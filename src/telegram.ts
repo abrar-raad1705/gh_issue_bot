@@ -92,6 +92,15 @@ export function escapeHtml(value: string): string {
 		.replaceAll('"', "&quot;");
 }
 
+function formatAuthor(user: { login?: string; html_url?: string } | undefined): string {
+	const login = user?.login?.trim() || "unknown";
+	const url = user?.html_url?.trim();
+	if (url && (url.startsWith("https://") || url.startsWith("http://"))) {
+		return `<a href="${escapeHtml(url)}">${escapeHtml(login)}</a>`;
+	}
+	return `<code>${escapeHtml(login)}</code>`;
+}
+
 function truncateText(text: string, maxLength: number): string {
 	const cleaned = text.replaceAll("\r\n", "\n").trim();
 	if (cleaned.length <= maxLength) {
@@ -245,6 +254,7 @@ export function buildRepoPickerView(
 
 	const text = [
 		"<b>GitHub Repositories</b>",
+		"",
 		`Tracking <b>${subscribedIds.size}</b> of <b>${repos.length}</b> repos.`,
 		"Tap a repo to toggle issue alerts:",
 	].join("\n");
@@ -294,7 +304,6 @@ export function formatIssueNotification(payload: GitHubIssueWebhookPayload): {
 	const issueNumber = payload.issue?.number;
 	const issueTitle = payload.issue?.title ?? "(untitled issue)";
 	const issueUrl = payload.issue?.html_url;
-	const author = payload.issue?.user?.login ?? "unknown";
 	const labels = (payload.issue?.labels ?? [])
 		.map((label) => label.name?.trim())
 		.filter((name): name is string => Boolean(name));
@@ -325,9 +334,11 @@ export function formatIssueNotification(payload: GitHubIssueWebhookPayload): {
 
 	const lines = [
 		`<b>${heading}</b>`,
+		"",
+		titleHtml,
+		"",
 		`<b>Repo:</b> <code>${escapeHtml(repoName)}</code>`,
-		`<b>Issue:</b> ${titleHtml}`,
-		`<b>Author:</b> @${escapeHtml(author)}`,
+		`<b>Author:</b> ${formatAuthor(payload.issue?.user)}`,
 	];
 
 	if (labels.length > 0) {
@@ -361,7 +372,6 @@ export function formatPullRequestNotification(payload: GitHubPullRequestWebhookP
 	const prNumber = pr?.number;
 	const prTitle = pr?.title ?? "(untitled pull request)";
 	const prUrl = pr?.html_url;
-	const author = pr?.user?.login ?? "unknown";
 	const labels = (pr?.labels ?? [])
 		.map((label) => label.name?.trim())
 		.filter((name): name is string => Boolean(name));
@@ -384,9 +394,11 @@ export function formatPullRequestNotification(payload: GitHubPullRequestWebhookP
 
 	const lines = [
 		`<b>${heading}</b>`,
+		"",
+		titleHtml,
+		"",
 		`<b>Repo:</b> <code>${escapeHtml(repoName)}</code>`,
-		`<b>PR:</b> ${titleHtml}`,
-		`<b>Author:</b> @${escapeHtml(author)}`,
+		`<b>Author:</b> ${formatAuthor(pr?.user)}`,
 	];
 
 	const headRef = pr?.head?.ref;

@@ -1,6 +1,10 @@
 import { env, exports } from "cloudflare:workers";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { buildRepoPickerView, formatIssueNotification } from "../src/telegram.ts";
+import {
+	buildRepoPickerView,
+	formatIssueNotification,
+	formatPullRequestNotification,
+} from "../src/telegram.ts";
 
 const TEST_TG_SECRET = "tg-secret-token";
 const TEST_GH_SECRET = "gh-webhook-secret";
@@ -508,8 +512,41 @@ describe("Telegram formatting helpers", () => {
 		});
 		expect(formatted.html).toContain("#12 Error in &lt;a &amp; b&gt;");
 		expect(formatted.html).toContain("Expected 1 &lt; 2 &amp; 3 &gt; 2");
+		expect(formatted.html).toContain("<b>Author:</b> <code>dev</code>");
+		expect(formatted.html).not.toContain("@dev");
+		expect(formatted.html).toContain("\n\n<a href=");
 		expect(formatted.replyMarkup?.inline_keyboard[0][0].url).toBe(
 			"https://github.com/me/app/issues/12",
 		);
+	});
+
+	it("links PR author to GitHub without Telegram @ mention and adds spacing", () => {
+		const formatted = formatPullRequestNotification({
+			action: "opened",
+			repository: { id: 1, full_name: "obvash/Upatto-frontend" },
+			pull_request: {
+				number: 27,
+				title: "Merge dev into main",
+				html_url: "https://github.com/obvash/Upatto-frontend/pull/27",
+				user: {
+					login: "abrar-raad1705",
+					html_url: "https://github.com/abrar-raad1705",
+				},
+				head: { ref: "dev" },
+				base: { ref: "main" },
+			},
+		});
+		expect(formatted.html).toBe(
+			[
+				"<b>🟢 New Pull Request</b>",
+				"",
+				'<a href="https://github.com/obvash/Upatto-frontend/pull/27">#27 Merge dev into main</a>',
+				"",
+				"<b>Repo:</b> <code>obvash/Upatto-frontend</code>",
+				'<b>Author:</b> <a href="https://github.com/abrar-raad1705">abrar-raad1705</a>',
+				"<b>Branch:</b> <code>dev</code> → <code>main</code>",
+			].join("\n"),
+		);
+		expect(formatted.html).not.toContain("@abrar");
 	});
 });

@@ -52,6 +52,7 @@ export interface GitHubIssueWebhookPayload {
 		body?: string | null;
 		user?: {
 			login?: string;
+			html_url?: string;
 		};
 		labels?: Array<GitHubIssueLabel>;
 	};
@@ -77,6 +78,7 @@ export interface GitHubPullRequestWebhookPayload {
 		merged?: boolean;
 		user?: {
 			login?: string;
+			html_url?: string;
 		};
 		labels?: Array<GitHubIssueLabel>;
 		head?: {

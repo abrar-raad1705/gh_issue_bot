@@ -45,17 +45,21 @@ flowchart LR
 ### Example Alerts
 
 > **🟢 New GitHub Issue**
+>
+> [#42 Fix login redirect loop](https://github.com/octocat/hello-world/issues/42)
+>
 > **Repo:** `octocat/hello-world`
-> **Issue:** [#42 Fix login redirect loop](https://github.com/octocat/hello-world/issues/42)
-> **Author:** @alice
+> **Author:** [alice](https://github.com/alice)
 > **Labels:** `bug`
 >
 > Redirect happens when session cookie expires during OAuth callback.
 
 > **🟣 Pull Request Merged**
+>
+> [#43 Handle expired session cookies](https://github.com/octocat/hello-world/pull/43)
+>
 > **Repo:** `octocat/hello-world`
-> **PR:** [#43 Handle expired session cookies](https://github.com/octocat/hello-world/pull/43)
-> **Author:** @bob
+> **Author:** [bob](https://github.com/bob)
 > **Branch:** `fix/oauth-redirect` → `main`
 
 ---
