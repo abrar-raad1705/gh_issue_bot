@@ -1,0 +1,11 @@
+# Copy to .dev.vars for local dev and secret uploads (never commit .dev.vars).
+TELEGRAM_BOT_TOKEN=123456789:replace-with-botfather-token
+TELEGRAM_WEBHOOK_SECRET=replace-with-random-secret
+GITHUB_APP_ID=123456
+# PKCS#1 or PKCS#8 PEM; \n-escaped single line or multiline quoted value both work.
+GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
+GITHUB_WEBHOOK_SECRET=replace-with-github-webhook-secret
+# Comma-separated numeric Telegram user IDs allowed to control this bot.
+ALLOWED_TELEGRAM_USER_IDS=123456789
+# Comma-separated GitHub usernames/org logins allowed to sync repos and send alerts.
+ALLOWED_GITHUB_ACCOUNTS=your-github-username,your-org-name
