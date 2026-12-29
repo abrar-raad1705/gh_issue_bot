@@ -1,29 +1,61 @@
-name: Notify org_tools to sync
+name: Sync to org_tools
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
-permissions: {}
+concurrency:
+  group: sync-org-tools
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
-  dispatch:
+  sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger repository_dispatch in target repo
+      - name: Check sync configuration
+        id: check
         env:
           DISPATCH_TOKEN: ${{ secrets.ORG_TOOLS_DISPATCH_TOKEN }}
           TARGET_REPO: ${{ vars.ORG_TOOLS_REPO }}
         run: |
           if [ -z "$DISPATCH_TOKEN" ] || [ -z "$TARGET_REPO" ]; then
-            echo "ORG_TOOLS_DISPATCH_TOKEN or ORG_TOOLS_REPO not configured; skipping sync trigger."
+            echo "ORG_TOOLS_DISPATCH_TOKEN or ORG_TOOLS_REPO not configured; skipping sync."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout gh_issue_bot (full history)
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: upstream
+          fetch-depth: 0
+
+      - name: Sync subtree into target repo
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          DISPATCH_TOKEN: ${{ secrets.ORG_TOOLS_DISPATCH_TOKEN }}
+          TARGET_REPO: ${{ vars.ORG_TOOLS_REPO }}
+        run: |
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$DISPATCH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=$AUTH_HEADER" \
+            clone "https://github.com/${TARGET_REPO}.git" target
+
+          cd target
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch ../upstream HEAD
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "${TARGET_REPO} is already up to date."
             exit 0
           fi
-          curl --fail-with-body --silent --show-error \
-            -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${TARGET_REPO}/dispatches" \
-            -d '{"event_type":"sync-gh-issue-bot"}'
+
+          git merge -X subtree=gh_issue_bot --no-edit \
+            -m "chore: sync gh_issue_bot from upstream" FETCH_HEAD
+          git -c "http.https://github.com/.extraheader=$AUTH_HEADER" push origin main
