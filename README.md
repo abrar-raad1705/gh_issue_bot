@@ -142,8 +142,12 @@ _(Or click **Use this template** on GitHub if template mode is enabled.)_
    _(Once uploaded, you can safely delete the downloaded `.pem` file from your computer.)_
 3. Register the Telegram webhook and `/` command menu:
    ```bash
-   set -a && source .dev.vars && set +a
-   WORKER_URL=https://gh-issue-bot.<subdomain>.workers.dev node scripts/set-webhook.mjs set
+   TELEGRAM_BOT_TOKEN="$(grep '^TELEGRAM_BOT_TOKEN=' .dev.vars | cut -d= -f2-)" \
+   TELEGRAM_WEBHOOK_SECRET="$(grep '^TELEGRAM_WEBHOOK_SECRET=' .dev.vars | cut -d= -f2-)" \
+   WORKER_URL=https://gh-issue-bot.<subdomain>.workers.dev \
+   node scripts/set-webhook.mjs set
+
+   TELEGRAM_BOT_TOKEN="$(grep '^TELEGRAM_BOT_TOKEN=' .dev.vars | cut -d= -f2-)" \
    node scripts/set-webhook.mjs commands
    ```
 4. Open your bot in Telegram, send `/repos`, tap a repository to toggle `✅`, and open a test issue or PR!
