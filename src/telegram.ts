@@ -7,12 +7,18 @@ import {
 	syncCachedRepos,
 	toggleSubscription,
 } from "./db.ts";
-import type { GitHubIssueWebhookPayload, GitHubPullRequestWebhookPayload } from "./github.ts";
+import type {
+	CommitChecksEvaluation,
+	GitHubIssueWebhookPayload,
+	GitHubPullRequestSummary,
+	GitHubPullRequestWebhookPayload,
+} from "./github.ts";
 import { fetchAllInstallationRepos } from "./github.ts";
 import { logError, logInfo, logWarn } from "./logger.ts";
 
 const PAGE_SIZE = 8;
 const MAX_BODY_PREVIEW = 280;
+const MAX_CHECKS_DISPLAYED = 8;
 
 export interface InlineKeyboardButton {
 	text: string;
@@ -430,6 +436,67 @@ export function formatPullRequestNotification(payload: GitHubPullRequestWebhookP
 	return { html: lines.join("\n"), replyMarkup };
 }
 
+export function formatPullRequestChecksPassedNotification(
+	repoFullName: string,
+	pr: GitHubPullRequestSummary,
+	evaluation: CommitChecksEvaluation,
+): {
+	html: string;
+	replyMarkup?: InlineKeyboardMarkup;
+} {
+	const prTitle = pr.title ?? "(untitled pull request)";
+	const prUrl = pr.html_url;
+	const heading = pr.draft ? "✅ All Checks Passed (Draft)" : "✅ All Checks Passed";
+	const numberPrefix = `#${pr.number} `;
+	const titleHtml = prUrl
+		? `<a href="${escapeHtml(prUrl)}">${escapeHtml(`${numberPrefix}${prTitle}`)}</a>`
+		: `<b>${escapeHtml(`${numberPrefix}${prTitle}`)}</b>`;
+
+	const lines = [
+		`<b>${heading}</b>`,
+		"",
+		titleHtml,
+		"",
+		`<b>Repo:</b> <code>${escapeHtml(repoFullName)}</code>`,
+		`<b>Author:</b> ${formatAuthor(pr.user)}`,
+	];
+
+	const headRef = pr.head?.ref;
+	const baseRef = pr.base?.ref;
+	if (headRef && baseRef) {
+		lines.push(
+			`<b>Branch:</b> <code>${escapeHtml(headRef)}</code> → <code>${escapeHtml(baseRef)}</code>`,
+		);
+	}
+
+	const summaryParts = [`${evaluation.passedCount} passed`];
+	if (evaluation.skippedOrNeutralCount > 0) {
+		summaryParts.push(`${evaluation.skippedOrNeutralCount} skipped/neutral`);
+	}
+	lines.push(`<b>Checks:</b> ${summaryParts.join(", ")}`);
+
+	if (evaluation.checks.length > 0) {
+		const displayed = evaluation.checks.slice(0, MAX_CHECKS_DISPLAYED);
+		for (const check of displayed) {
+			const marker = check.status === "success" ? "✓" : "⊘";
+			const suffix = check.status === "success" ? "" : ` (${check.status})`;
+			lines.push(`• ${marker} ${escapeHtml(check.name)}${suffix}`);
+		}
+		const remaining = evaluation.checks.length - displayed.length;
+		if (remaining > 0) {
+			lines.push(`• …and ${remaining} more`);
+		}
+	}
+
+	const replyMarkup: InlineKeyboardMarkup | undefined = prUrl
+		? {
+				inline_keyboard: [[{ text: "Open PR on GitHub", url: prUrl }]],
+			}
+		: undefined;
+
+	return { html: lines.join("\n"), replyMarkup };
+}
+
 function extractCommand(text: string): string {
 	const firstToken = text.trim().split(/\s+/)[0] ?? "";
 	const withoutMention = firstToken.split("@")[0] ?? "";
@@ -489,7 +556,7 @@ async function handleCommand(message: TelegramMessage, env: Env): Promise<void> 
 			const html = [
 				"<b>GitHub Issue Notifier</b>",
 				"",
-				"Pick repositories accessible to your GitHub App and get alerted here for issues and pull requests.",
+				"Pick repositories accessible to your GitHub App and get alerted here for issues, pull requests, and passed PR checks.",
 				"",
 				"<b>Commands</b>",
 				"/repos — Browse and toggle repositories",

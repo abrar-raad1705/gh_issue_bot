@@ -1,6 +1,6 @@
 # GitHub Issue & PR Telegram Bot
 
-Get instant Telegram notifications whenever **issues** or **pull requests** are opened, reopened, closed, or merged in any GitHub repository you pick directly inside Telegram.
+Get instant Telegram notifications whenever **issues** or **pull requests** are opened, reopened, closed, or merged — and when **all PR checks pass** — in any GitHub repository you pick directly inside Telegram.
 
 Runs on **Cloudflare Workers + D1** (always-free tier, zero cold starts, no inactivity pause) and uses a **GitHub App** so you only ever configure **one webhook URL** for all your personal and organization repositories.
 
@@ -8,10 +8,11 @@ Runs on **Cloudflare Workers + D1** (always-free tier, zero cold starts, no inac
 
 - **In-chat repository picker (`/repos`):** Paginated inline buttons (`✅` / `⬜`) showing every repository accessible to your GitHub App, with a **Refresh from GitHub** button.
 - **Manage subscriptions (`/list`):** View active repositories and unmute with one tap.
-- **Issues & Pull Requests:**
+- **Issues, Pull Requests & PR Checks:**
   - `🟢 New GitHub Issue` / `🔁 GitHub Issue Reopened` / `🔴 GitHub Issue Closed`
   - `🟢 New Pull Request` / `📝 New Draft Pull Request` / `🔁 Pull Request Reopened` / `🟣 Pull Request Merged` / `🔴 Pull Request Closed`
-  - Shows branch info (`head → base`) on PRs, labels, author, truncated description preview, and a direct **Open on GitHub** button.
+  - `✅ All Checks Passed` — verifies that **every** latest check run and commit status on the PR's head commit has passed (deduplicated per PR commit in D1 so multi-check builds like Cloudflare Workers Builds or GitHub Actions send exactly one alert).
+  - Shows branch info (`head → base`) on PRs, labels, author, truncated description preview, check summary, and a direct **Open on GitHub** button.
 - **Single webhook URL:** Uses a GitHub App instead of per-repo webhooks.
 - **Organization & team ready:** Works across multiple personal/org installations and supports multiple Telegram users and group chats.
 - **Rename-safe:** Matches events by numeric `repo_id` and updates stored repo names automatically.
@@ -27,20 +28,20 @@ Runs on **Cloudflare Workers + D1** (always-free tier, zero cold starts, no inac
 
 ```mermaid
 flowchart LR
-    GH[GitHub App] -- "POST /github/webhook\n(issues, pull_request)" --> W[Cloudflare Worker]
+    GH[GitHub App] -- "POST /github/webhook\n(issues, pull_request, check_run, check_suite, status)" --> W[Cloudflare Worker]
     TG[Telegram Bot API] -- "POST /telegram/webhook\n(/repos, /list, buttons)" --> W
-    W <--> D1[(Cloudflare D1\nrepo_cache & subscriptions)]
+    W <--> D1[(Cloudflare D1\nrepo_cache, subscriptions & pr_checks_notified)]
     W -- "JWT + Installation API" --> GHAPI[GitHub REST API]
     W -- "sendMessage / editMessageText" --> TG
 ```
 
 ### Routes
 
-| Route                    | Purpose                                                                   |
-| ------------------------ | ------------------------------------------------------------------------- |
-| `POST /telegram/webhook` | Handles `/start`, `/help`, `/repos`, `/list`, and inline button callbacks |
-| `POST /github/webhook`   | Handles `ping`, `issues`, and `pull_request` events                       |
-| `GET /health`            | Health check returning `{"ok": true}`                                     |
+| Route                    | Purpose                                                                                   |
+| ------------------------ | ----------------------------------------------------------------------------------------- |
+| `POST /telegram/webhook` | Handles `/start`, `/help`, `/repos`, `/list`, and inline button callbacks                 |
+| `POST /github/webhook`   | Handles `ping`, `issues`, `pull_request`, `check_run`, `check_suite`, and `status` events |
+| `GET /health`            | Health check returning `{"ok": true}`                                                     |
 
 ### Example Alerts
 
@@ -61,6 +62,18 @@ flowchart LR
 > **Repo:** `octocat/hello-world`
 > **Author:** [bob](https://github.com/bob)
 > **Branch:** `fix/oauth-redirect` → `main`
+
+> **✅ All Checks Passed**
+>
+> [#43 Handle expired session cookies](https://github.com/octocat/hello-world/pull/43)
+>
+> **Repo:** `octocat/hello-world`
+> **Author:** [bob](https://github.com/bob)
+> **Branch:** `fix/oauth-redirect` → `main`
+> **Checks:** 3 passed
+> • ✓ Workers Builds: upatto-admin
+> • ✓ Workers Builds: upatto-root
+> • ✓ Workers Builds: upatto-web
 
 ---
 
@@ -126,9 +139,11 @@ _(Or click **Use this template** on GitHub if template mode is enabled.)_
 3. **Permissions → Repository permissions:**
    - **Issues:** `Read-only`
    - **Pull requests:** `Read-only`
+   - **Checks:** `Read-only` _(required for "All checks passed" alerts)_
+   - **Commit statuses:** `Read-only` _(recommended if any CI uses legacy commit statuses)_
    - **Metadata:** `Read-only` (enabled automatically)
 4. **Subscribe to events:**
-   - Check **Issues** and **Pull requests**
+   - Check **Issues**, **Pull requests**, **Check run**, **Check suite**, and **Status**
 5. **Where can this GitHub App be installed?**
    - Choose **Only on this account** for personal repos only.
    - Choose **Any account** if you also want to install it on an **organization** (keep `ALLOWED_GITHUB_ACCOUNTS` configured so unexpected accounts are ignored).
@@ -201,8 +216,8 @@ You have two options:
   2. Install the app on your org (if you're not an org owner, wait for an owner to approve the request).
   3. Include the org's exact URL slug (the `<org>` part of `github.com/<org>`) in `ALLOWED_GITHUB_ACCOUNTS` and redeploy secrets.
   4. Tap **🔄 Refresh from GitHub** inside `/repos`.
-- **No PR notifications after adding Pull requests:**
-  When adding `Pull requests: Read-only` to an existing app, GitHub requires accepting the updated permission: **GitHub → Settings → Applications → Installed GitHub Apps → Configure → Review request → Accept new permissions** (same for org owners).
+- **No PR or PR check notifications after adding permissions:**
+  When adding `Pull requests: Read-only`, `Checks: Read-only`, or `Commit statuses: Read-only` to an existing app, GitHub requires accepting the updated permissions: **GitHub → Settings → Applications → Installed GitHub Apps → Configure → Review request → Accept new permissions** (same for org owners). Also remember to apply D1 migrations (`npx cf d1 migrations apply <YOUR_D1_DATABASE_ID> --dir migrations`) after pulling updates.
 - **`/` command menu didn't update in Telegram:**
   Close and reopen the chat to clear Telegram's client cache after running `node scripts/set-webhook.mjs commands`.
 - **Check live logs:**

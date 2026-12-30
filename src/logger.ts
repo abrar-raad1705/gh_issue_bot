@@ -3,9 +3,13 @@ export interface LogFields {
 	fromId?: number | null;
 	chatId?: string;
 	deliveryId?: string;
+	event?: string;
 	repoId?: number;
 	repoFullName?: string | null;
 	action?: string;
+	prNumber?: number;
+	headSha?: string;
+	reason?: string;
 	subscribed?: boolean;
 	subscribers?: number;
 	notified?: number;

@@ -155,3 +155,55 @@ export async function updateSubscriptionRepoName(
 		.bind(repoFullName, repoId)
 		.run();
 }
+
+export async function hasNotifiedPrChecks(
+	db: D1Database,
+	repoId: number,
+	prNumber: number,
+	headSha: string,
+): Promise<boolean> {
+	const row = await db
+		.prepare(
+			`SELECT 1 AS found
+			 FROM pr_checks_notified
+			 WHERE repo_id = ?1 AND pr_number = ?2 AND head_sha = ?3`,
+		)
+		.bind(repoId, prNumber, headSha)
+		.first<{ found: number }>();
+	return row !== null;
+}
+
+/**
+ * Atomically records a PR check-pass notification for `(repoId, prNumber, headSha)`.
+ * Returns `true` if this caller claimed the notification, or `false` if already sent.
+ */
+export async function claimPrChecksNotification(
+	db: D1Database,
+	repoId: number,
+	prNumber: number,
+	headSha: string,
+): Promise<boolean> {
+	const result = await db
+		.prepare(
+			`INSERT OR IGNORE INTO pr_checks_notified (repo_id, pr_number, head_sha, notified_at)
+			 VALUES (?1, ?2, ?3, ?4)`,
+		)
+		.bind(repoId, prNumber, headSha, new Date().toISOString())
+		.run();
+	return (result.meta.changes ?? 0) > 0;
+}
+
+export async function releasePrChecksNotification(
+	db: D1Database,
+	repoId: number,
+	prNumber: number,
+	headSha: string,
+): Promise<void> {
+	await db
+		.prepare(
+			`DELETE FROM pr_checks_notified
+			 WHERE repo_id = ?1 AND pr_number = ?2 AND head_sha = ?3`,
+		)
+		.bind(repoId, prNumber, headSha)
+		.run();
+}
