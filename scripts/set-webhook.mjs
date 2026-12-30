@@ -12,6 +12,8 @@
 const BOT_COMMANDS = [
 	{ command: "repos", description: "Browse and toggle GitHub repositories" },
 	{ command: "list", description: "View or unmute subscribed repositories" },
+	{ command: "issues", description: "List open issues across subscribed repos" },
+	{ command: "prs", description: "List open pull requests across subscribed repos" },
 	{ command: "help", description: "Show help and available commands" },
 	{ command: "start", description: "Start the bot" },
 ];

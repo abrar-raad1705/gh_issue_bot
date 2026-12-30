@@ -8,6 +8,7 @@ Runs on **Cloudflare Workers + D1** (always-free tier, zero cold starts, no inac
 
 - **In-chat repository picker (`/repos`):** Paginated inline buttons (`✅` / `⬜`) showing every repository accessible to your GitHub App, with a **Refresh from GitHub** button.
 - **Manage subscriptions (`/list`):** View active repositories and unmute with one tap.
+- **On-demand open lists (`/issues`, `/prs`):** Fetch all currently open issues or pull requests across your subscribed repositories with pagination, refresh, and one-tap switching.
 - **Issues, Pull Requests & PR Checks:**
   - `🟢 New GitHub Issue` / `🔁 GitHub Issue Reopened` / `🔴 GitHub Issue Closed`
   - `🟢 New Pull Request` / `📝 New Draft Pull Request` / `🔁 Pull Request Reopened` / `🟣 Pull Request Merged` / `🔴 Pull Request Closed`
@@ -37,11 +38,11 @@ flowchart LR
 
 ### Routes
 
-| Route                    | Purpose                                                                                   |
-| ------------------------ | ----------------------------------------------------------------------------------------- |
-| `POST /telegram/webhook` | Handles `/start`, `/help`, `/repos`, `/list`, and inline button callbacks                 |
-| `POST /github/webhook`   | Handles `ping`, `issues`, `pull_request`, `check_run`, `check_suite`, and `status` events |
-| `GET /health`            | Health check returning `{"ok": true}`                                                     |
+| Route                    | Purpose                                                                                      |
+| ------------------------ | -------------------------------------------------------------------------------------------- |
+| `POST /telegram/webhook` | Handles `/start`, `/help`, `/repos`, `/list`, `/issues`, `/prs`, and inline button callbacks |
+| `POST /github/webhook`   | Handles `ping`, `issues`, `pull_request`, `check_run`, `check_suite`, and `status` events    |
+| `GET /health`            | Health check returning `{"ok": true}`                                                        |
 
 ### Example Alerts
 
@@ -196,12 +197,14 @@ You have two options:
 
 ## Commands
 
-| Command  | Action                                                                   |
-| -------- | ------------------------------------------------------------------------ |
-| `/repos` | Browse and toggle repositories (`✅` / `⬜`) with pagination and refresh |
-| `/list`  | View currently subscribed repositories and unmute with one tap           |
-| `/help`  | Show usage instructions                                                  |
-| `/start` | Welcome message with quick button to browse repos                        |
+| Command   | Action                                                                   |
+| --------- | ------------------------------------------------------------------------ |
+| `/repos`  | Browse and toggle repositories (`✅` / `⬜`) with pagination and refresh |
+| `/list`   | View currently subscribed repositories and unmute with one tap           |
+| `/issues` | Fetch all open issues across your subscribed repositories                |
+| `/prs`    | Fetch all open pull requests across your subscribed repositories         |
+| `/help`   | Show usage instructions                                                  |
+| `/start`  | Welcome message with quick button to browse repos                        |
 
 ## Security Notes
 

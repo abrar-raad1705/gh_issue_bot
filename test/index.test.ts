@@ -1,6 +1,8 @@
 import { env, exports } from "cloudflare:workers";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
+	buildOpenIssuesView,
+	buildOpenPullRequestsView,
 	buildRepoPickerView,
 	formatIssueNotification,
 	formatPullRequestChecksPassedNotification,
@@ -885,6 +887,201 @@ describe("Worker endpoints", () => {
 			restore();
 		}
 	});
+
+	it("handles /issues and /prs commands across subscribed repos and excludes PRs from /issues", async () => {
+		const calls: Array<RecordedFetchCall> = [];
+		const restore = mockExternalFetch(calls, (url) => {
+			if (url.endsWith("/app/installations/321/access_tokens")) {
+				return Response.json({ token: "ghs_test_token" });
+			}
+			if (url.includes("/repos/octocat/alpha/issues?state=open")) {
+				return Response.json([
+					{
+						number: 12,
+						title: "Crash on <startup>",
+						html_url: "https://github.com/octocat/alpha/issues/12",
+						user: { login: "alice" },
+						labels: [{ name: "bug" }],
+					},
+					{
+						number: 11,
+						title: "PR returned by issues endpoint",
+						html_url: "https://github.com/octocat/alpha/pull/11",
+						user: { login: "bob" },
+						pull_request: { url: "https://api.github.com/repos/octocat/alpha/pulls/11" },
+					},
+				]);
+			}
+			if (url.includes("/repos/octocat/beta/issues?state=open")) {
+				return Response.json([
+					{
+						number: 3,
+						title: "Add docs",
+						html_url: "https://github.com/octocat/beta/issues/3",
+						user: { login: "charlie" },
+						labels: [],
+					},
+				]);
+			}
+			if (url.includes("/repos/octocat/alpha/pulls?state=open")) {
+				return Response.json([
+					{
+						number: 11,
+						title: "Fix startup crash",
+						html_url: "https://github.com/octocat/alpha/pull/11",
+						draft: false,
+						user: { login: "bob" },
+						head: { ref: "fix/startup" },
+						base: { ref: "main" },
+					},
+				]);
+			}
+			if (url.includes("/repos/octocat/beta/pulls?state=open")) {
+				return Response.json([
+					{
+						number: 5,
+						title: "WIP: New theme",
+						html_url: "https://github.com/octocat/beta/pull/5",
+						draft: true,
+						user: { login: "alice" },
+						head: { ref: "feat/theme" },
+						base: { ref: "dev" },
+					},
+				]);
+			}
+			return new Response("Not found", { status: 404 });
+		});
+
+		try {
+			const now = new Date().toISOString();
+			await env.DB.batch([
+				env.DB.prepare(
+					`INSERT INTO repo_cache (repo_id, full_name, installation_id, is_private, html_url, updated_at)
+					 VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+				).bind(101, "octocat/alpha", 321, 0, "https://github.com/octocat/alpha", now),
+				env.DB.prepare(
+					`INSERT INTO repo_cache (repo_id, full_name, installation_id, is_private, html_url, updated_at)
+					 VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+				).bind(102, "octocat/beta", 321, 1, "https://github.com/octocat/beta", now),
+				env.DB.prepare(
+					`INSERT INTO subscriptions (chat_id, repo_id, repo_full_name, created_at)
+					 VALUES (?1, ?2, ?3, ?4)`,
+				).bind(String(TEST_USER_ID), 101, "octocat/alpha", now),
+				env.DB.prepare(
+					`INSERT INTO subscriptions (chat_id, repo_id, repo_full_name, created_at)
+					 VALUES (?1, ?2, ?3, ?4)`,
+				).bind(String(TEST_USER_ID), 102, "octocat/beta", now),
+			]);
+
+			// /issues command
+			const issuesRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-Telegram-Bot-Api-Secret-Token": TEST_TG_SECRET,
+				},
+				body: JSON.stringify({
+					update_id: 200,
+					message: {
+						message_id: 10,
+						chat: { id: TEST_USER_ID, type: "private" },
+						from: { id: TEST_USER_ID },
+						text: "/issues",
+					},
+				}),
+			});
+			expect(issuesRes.status).toBe(200);
+			const issuesMsg = calls.find((c) => c.url.endsWith("/sendMessage"));
+			expect(issuesMsg).toBeDefined();
+			const issuesText = String(issuesMsg?.body.text);
+			expect(issuesText).toContain("Open Issues (2 across 2 repos)");
+			expect(issuesText).toContain("#12 Crash on &lt;startup&gt;");
+			expect(issuesText).toContain("#3 Add docs");
+			expect(issuesText).not.toContain("PR returned by issues endpoint");
+
+			// /prs command
+			calls.length = 0;
+			const prsRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-Telegram-Bot-Api-Secret-Token": TEST_TG_SECRET,
+				},
+				body: JSON.stringify({
+					update_id: 201,
+					message: {
+						message_id: 11,
+						chat: { id: TEST_USER_ID, type: "private" },
+						from: { id: TEST_USER_ID },
+						text: "/prs",
+					},
+				}),
+			});
+			expect(prsRes.status).toBe(200);
+			const prsMsg = calls.find((c) => c.url.endsWith("/sendMessage"));
+			expect(prsMsg).toBeDefined();
+			const prsText = String(prsMsg?.body.text);
+			expect(prsText).toContain("Open Pull Requests (2 across 2 repos)");
+			expect(prsText).toContain("#11 Fix startup crash");
+			expect(prsText).toContain("<code>fix/startup</code> → <code>main</code>");
+			expect(prsText).toContain("📝 ");
+			expect(prsText).toContain("#5 WIP: New theme");
+
+			// Inline button callback switching to open issues edits the message in place
+			calls.length = 0;
+			const cbRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-Telegram-Bot-Api-Secret-Token": TEST_TG_SECRET,
+				},
+				body: JSON.stringify({
+					update_id: 202,
+					callback_query: {
+						id: "cb-issues",
+						from: { id: TEST_USER_ID },
+						message: {
+							message_id: 11,
+							chat: { id: TEST_USER_ID, type: "private" },
+						},
+						data: "i:0",
+					},
+				}),
+			});
+			expect(cbRes.status).toBe(200);
+			expect(calls.some((c) => c.url.endsWith("/editMessageText"))).toBe(true);
+			expect(calls.some((c) => c.url.endsWith("/answerCallbackQuery"))).toBe(true);
+		} finally {
+			restore();
+		}
+	});
+
+	it("returns helpful empty state for /issues and /prs when no repos are subscribed", async () => {
+		const calls: Array<RecordedFetchCall> = [];
+		const restore = mockExternalFetch(calls);
+		try {
+			const res = await exports.default.fetch("https://example.com/telegram/webhook", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-Telegram-Bot-Api-Secret-Token": TEST_TG_SECRET,
+				},
+				body: JSON.stringify({
+					update_id: 203,
+					message: {
+						message_id: 12,
+						chat: { id: TEST_USER_ID, type: "private" },
+						from: { id: TEST_USER_ID },
+						text: "/prs",
+					},
+				}),
+			});
+			expect(res.status).toBe(200);
+			expect(String(calls[0]?.body.text)).toContain("You are not tracking any repositories yet");
+		} finally {
+			restore();
+		}
+	});
 });
 
 describe("Telegram formatting helpers", () => {
@@ -1005,5 +1202,30 @@ describe("Telegram formatting helpers", () => {
 		expect(formatted.replyMarkup?.inline_keyboard[0][0].url).toBe(
 			"https://github.com/obvash/Upatto-frontend/pull/27",
 		);
+	});
+
+	it("paginates open issues and PR views and renders failed repo warnings", () => {
+		const issues = Array.from({ length: 12 }, (_, idx) => ({
+			repoFullName: idx < 6 ? "octocat/alpha" : "octocat/beta",
+			number: 100 - idx,
+			title: `Issue #${idx} <tag>`,
+			htmlUrl: `https://github.com/octocat/repo/issues/${100 - idx}`,
+			authorLogin: "alice",
+			labels: ["bug"],
+		}));
+		const page0 = buildOpenIssuesView(issues, 3, ["octocat/broken"], 0);
+		expect(page0.text).toContain("Open Issues (12 across 3 repos) — Page 1/2");
+		expect(page0.text).toContain("Issue #0 &lt;tag&gt;");
+		expect(page0.text).not.toContain("Issue #10");
+		expect(page0.text).toContain("Could not fetch: <code>octocat/broken</code>");
+		expect(page0.replyMarkup.inline_keyboard[0].some((b) => b.callback_data === "i:1")).toBe(true);
+
+		const page1 = buildOpenIssuesView(issues, 3, [], 1);
+		expect(page1.text).toContain("Page 2/2");
+		expect(page1.text).toContain("Issue #10");
+		expect(page1.replyMarkup.inline_keyboard[0].some((b) => b.callback_data === "i:0")).toBe(true);
+
+		const emptyPrs = buildOpenPullRequestsView([], 2, [], 0);
+		expect(emptyPrs.text).toContain("No open pull requests across your <b>2</b> subscribed repos.");
 	});
 });

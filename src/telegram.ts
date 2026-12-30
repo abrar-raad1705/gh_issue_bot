@@ -10,15 +10,25 @@ import {
 import type {
 	CommitChecksEvaluation,
 	GitHubIssueWebhookPayload,
+	GitHubOpenIssueItem,
+	GitHubOpenPullRequestItem,
 	GitHubPullRequestSummary,
 	GitHubPullRequestWebhookPayload,
+	RepoFetchTarget,
 } from "./github.ts";
-import { fetchAllInstallationRepos } from "./github.ts";
+import {
+	fetchAllInstallationRepos,
+	fetchOpenIssuesForRepos,
+	fetchOpenPullRequestsForRepos,
+} from "./github.ts";
 import { logError, logInfo, logWarn } from "./logger.ts";
 
 const PAGE_SIZE = 8;
+const ITEMS_PAGE_SIZE = 10;
 const MAX_BODY_PREVIEW = 280;
 const MAX_CHECKS_DISPLAYED = 8;
+const MAX_ITEM_TITLE_LENGTH = 90;
+const MAX_INLINE_LABELS = 3;
 
 export interface InlineKeyboardButton {
 	text: string;
@@ -291,7 +301,13 @@ export function buildSubscriptionsView(subscriptions: Array<SubscriptionRow>): {
 			callback_data: `u:${sub.repo_id}`,
 		},
 	]);
-	rows.push([{ text: "➕ Add / Manage Repos", callback_data: "p:0" }]);
+	rows.push(
+		[
+			{ text: "🟢 Open Issues", callback_data: "i:0" },
+			{ text: "🟣 Open PRs", callback_data: "pr:0" },
+		],
+		[{ text: "➕ Add / Manage Repos", callback_data: "p:0" }],
+	);
 
 	const lines = [
 		`<b>Subscribed Repositories (${subscriptions.length})</b>`,
@@ -299,6 +315,180 @@ export function buildSubscriptionsView(subscriptions: Array<SubscriptionRow>): {
 		...subscriptions.map((sub) => `• <code>${escapeHtml(sub.repo_full_name)}</code>`),
 	];
 	return { text: lines.join("\n"), replyMarkup: { inline_keyboard: rows } };
+}
+
+function formatHttpLink(url: string, label: string): string {
+	const trimmed = url.trim();
+	if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+		return `<a href="${escapeHtml(trimmed)}">${escapeHtml(label)}</a>`;
+	}
+	return `<b>${escapeHtml(label)}</b>`;
+}
+
+function buildOpenItemsView<T extends { repoFullName: string }>(options: {
+	heading: string;
+	emptyLabel: string;
+	callbackPrefix: "i" | "pr";
+	switchButton: InlineKeyboardButton;
+	items: Array<T>;
+	subscribedRepoCount: number;
+	failedRepos: Array<string>;
+	requestedPage: number;
+	formatLine: (item: T) => string;
+}): { text: string; replyMarkup: InlineKeyboardMarkup } {
+	const {
+		heading,
+		emptyLabel,
+		callbackPrefix,
+		switchButton,
+		items,
+		subscribedRepoCount,
+		failedRepos,
+		requestedPage,
+		formatLine,
+	} = options;
+	const repoWord = subscribedRepoCount === 1 ? "repo" : "repos";
+
+	if (subscribedRepoCount === 0) {
+		return {
+			text: [
+				`<b>${heading}</b>`,
+				"",
+				"You are not tracking any repositories yet. Use /repos to pick repositories first.",
+			].join("\n"),
+			replyMarkup: {
+				inline_keyboard: [[{ text: "Browse Repositories", callback_data: "p:0" }]],
+			},
+		};
+	}
+
+	if (items.length === 0) {
+		const lines = [
+			`<b>${heading}</b>`,
+			"",
+			`No open ${emptyLabel} across your <b>${subscribedRepoCount}</b> subscribed ${repoWord}.`,
+		];
+		if (failedRepos.length > 0) {
+			lines.push(
+				"",
+				`⚠️ Could not fetch: ${failedRepos.map((repo) => `<code>${escapeHtml(repo)}</code>`).join(", ")}`,
+			);
+		}
+		return {
+			text: lines.join("\n"),
+			replyMarkup: {
+				inline_keyboard: [
+					[{ text: "🔄 Refresh", callback_data: `${callbackPrefix}:0` }, switchButton],
+				],
+			},
+		};
+	}
+
+	const totalPages = Math.max(1, Math.ceil(items.length / ITEMS_PAGE_SIZE));
+	const page = Math.min(Math.max(0, requestedPage), totalPages - 1);
+	const slice = items.slice(page * ITEMS_PAGE_SIZE, (page + 1) * ITEMS_PAGE_SIZE);
+
+	const repoCounts = new Map<string, number>();
+	for (const item of items) {
+		repoCounts.set(item.repoFullName, (repoCounts.get(item.repoFullName) ?? 0) + 1);
+	}
+
+	const pageSuffix = totalPages > 1 ? ` — Page ${page + 1}/${totalPages}` : "";
+	const lines = [
+		`<b>${heading} (${items.length} across ${subscribedRepoCount} ${repoWord})${pageSuffix}</b>`,
+	];
+
+	let currentRepo = "";
+	for (const item of slice) {
+		if (item.repoFullName !== currentRepo) {
+			currentRepo = item.repoFullName;
+			const count = repoCounts.get(currentRepo) ?? 0;
+			lines.push("", `<b><code>${escapeHtml(currentRepo)}</code> (${count})</b>`);
+		}
+		lines.push(formatLine(item));
+	}
+
+	if (failedRepos.length > 0) {
+		lines.push(
+			"",
+			`⚠️ Could not fetch: ${failedRepos.map((repo) => `<code>${escapeHtml(repo)}</code>`).join(", ")}`,
+		);
+	}
+
+	const rows: Array<Array<InlineKeyboardButton>> = [];
+	if (totalPages > 1) {
+		const navRow: Array<InlineKeyboardButton> = [];
+		if (page > 0) {
+			navRow.push({ text: "⬅️ Prev", callback_data: `${callbackPrefix}:${page - 1}` });
+		}
+		navRow.push({
+			text: `Page ${page + 1}/${totalPages}`,
+			callback_data: `${callbackPrefix}:${page}`,
+		});
+		if (page < totalPages - 1) {
+			navRow.push({ text: "Next ➡️", callback_data: `${callbackPrefix}:${page + 1}` });
+		}
+		rows.push(navRow);
+	}
+	rows.push([{ text: "🔄 Refresh", callback_data: `${callbackPrefix}:${page}` }, switchButton]);
+
+	return { text: lines.join("\n"), replyMarkup: { inline_keyboard: rows } };
+}
+
+export function buildOpenIssuesView(
+	items: Array<GitHubOpenIssueItem>,
+	subscribedRepoCount: number,
+	failedRepos: Array<string>,
+	requestedPage: number,
+): { text: string; replyMarkup: InlineKeyboardMarkup } {
+	return buildOpenItemsView({
+		heading: "🟢 Open Issues",
+		emptyLabel: "issues",
+		callbackPrefix: "i",
+		switchButton: { text: "🟣 Open PRs", callback_data: "pr:0" },
+		items,
+		subscribedRepoCount,
+		failedRepos,
+		requestedPage,
+		formatLine: (issue) => {
+			const title = truncateText(issue.title, MAX_ITEM_TITLE_LENGTH);
+			const link = formatHttpLink(issue.htmlUrl, `#${issue.number} ${title}`);
+			const labels = issue.labels
+				.slice(0, MAX_INLINE_LABELS)
+				.map((label) => `<code>${escapeHtml(truncateText(label, 24))}</code>`)
+				.join(" ");
+			const labelSuffix = labels ? ` ${labels}` : "";
+			return `• ${link} — ${escapeHtml(issue.authorLogin)}${labelSuffix}`;
+		},
+	});
+}
+
+export function buildOpenPullRequestsView(
+	items: Array<GitHubOpenPullRequestItem>,
+	subscribedRepoCount: number,
+	failedRepos: Array<string>,
+	requestedPage: number,
+): { text: string; replyMarkup: InlineKeyboardMarkup } {
+	return buildOpenItemsView({
+		heading: "🟣 Open Pull Requests",
+		emptyLabel: "pull requests",
+		callbackPrefix: "pr",
+		switchButton: { text: "🟢 Open Issues", callback_data: "i:0" },
+		items,
+		subscribedRepoCount,
+		failedRepos,
+		requestedPage,
+		formatLine: (pr) => {
+			const draftPrefix = pr.draft ? "📝 " : "";
+			const title = truncateText(pr.title, MAX_ITEM_TITLE_LENGTH);
+			const link = formatHttpLink(pr.htmlUrl, `#${pr.number} ${title}`);
+			const branchInfo =
+				pr.headRef && pr.baseRef
+					? ` (<code>${escapeHtml(truncateText(pr.headRef, 30))}</code> → <code>${escapeHtml(truncateText(pr.baseRef, 30))}</code>)`
+					: "";
+			return `• ${draftPrefix}${link}${branchInfo} — ${escapeHtml(pr.authorLogin)}`;
+		},
+	});
 }
 
 export function formatIssueNotification(payload: GitHubIssueWebhookPayload): {
@@ -546,6 +736,116 @@ async function renderRepoPicker(
 	}
 }
 
+async function resolveSubscribedRepoTargets(
+	env: Env,
+	subscriptions: Array<SubscriptionRow>,
+): Promise<{ targets: Array<RepoFetchTarget>; missingRepos: Array<string> }> {
+	if (subscriptions.length === 0) {
+		return { targets: [], missingRepos: [] };
+	}
+
+	let cached = await listCachedRepos(env.DB);
+	let byId = new Map(cached.map((repo) => [repo.repo_id, repo]));
+	const needsRefresh = subscriptions.some((sub) => !byId.has(sub.repo_id));
+	if (needsRefresh) {
+		cached = await getReposEnsuringCache(env, true);
+		byId = new Map(cached.map((repo) => [repo.repo_id, repo]));
+	}
+
+	const targets: Array<RepoFetchTarget> = [];
+	const missingRepos: Array<string> = [];
+	for (const sub of subscriptions) {
+		const repo = byId.get(sub.repo_id);
+		if (repo) {
+			targets.push({
+				repoId: repo.repo_id,
+				fullName: repo.full_name,
+				installationId: repo.installation_id,
+			});
+		} else {
+			missingRepos.push(sub.repo_full_name);
+		}
+	}
+
+	return { targets, missingRepos };
+}
+
+async function renderOpenIssues(
+	env: Env,
+	chatId: number,
+	page: number,
+	editMessageId?: number,
+): Promise<void> {
+	const subs = await listSubscriptionsForChat(env.DB, String(chatId));
+	let view: { text: string; replyMarkup: InlineKeyboardMarkup };
+
+	if (subs.length === 0) {
+		view = buildOpenIssuesView([], 0, [], page);
+	} else {
+		const { targets, missingRepos } = await resolveSubscribedRepoTargets(env, subs);
+		const result = await fetchOpenIssuesForRepos(
+			env.GITHUB_APP_ID,
+			env.GITHUB_APP_PRIVATE_KEY,
+			targets,
+			env.ALLOWED_GITHUB_ACCOUNTS,
+		);
+		const failedRepos = Array.from(new Set([...missingRepos, ...result.failedRepos])).sort((a, b) =>
+			a.toLowerCase().localeCompare(b.toLowerCase()),
+		);
+		view = buildOpenIssuesView(result.items, subs.length, failedRepos, page);
+	}
+
+	if (editMessageId !== undefined) {
+		await editTelegramMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			editMessageId,
+			view.text,
+			view.replyMarkup,
+		);
+	} else {
+		await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, view.text, view.replyMarkup);
+	}
+}
+
+async function renderOpenPullRequests(
+	env: Env,
+	chatId: number,
+	page: number,
+	editMessageId?: number,
+): Promise<void> {
+	const subs = await listSubscriptionsForChat(env.DB, String(chatId));
+	let view: { text: string; replyMarkup: InlineKeyboardMarkup };
+
+	if (subs.length === 0) {
+		view = buildOpenPullRequestsView([], 0, [], page);
+	} else {
+		const { targets, missingRepos } = await resolveSubscribedRepoTargets(env, subs);
+		const result = await fetchOpenPullRequestsForRepos(
+			env.GITHUB_APP_ID,
+			env.GITHUB_APP_PRIVATE_KEY,
+			targets,
+			env.ALLOWED_GITHUB_ACCOUNTS,
+		);
+		const failedRepos = Array.from(new Set([...missingRepos, ...result.failedRepos])).sort((a, b) =>
+			a.toLowerCase().localeCompare(b.toLowerCase()),
+		);
+		view = buildOpenPullRequestsView(result.items, subs.length, failedRepos, page);
+	}
+
+	if (editMessageId !== undefined) {
+		await editTelegramMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			editMessageId,
+			view.text,
+			view.replyMarkup,
+		);
+	} else {
+		await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, view.text, view.replyMarkup);
+	}
+}
+
 async function handleCommand(message: TelegramMessage, env: Env): Promise<void> {
 	const command = extractCommand(message.text ?? "");
 	const chatId = message.chat.id;
@@ -561,10 +861,18 @@ async function handleCommand(message: TelegramMessage, env: Env): Promise<void> 
 				"<b>Commands</b>",
 				"/repos — Browse and toggle repositories",
 				"/list — View or unmute subscribed repositories",
+				"/issues — List open issues in subscribed repositories",
+				"/prs — List open pull requests in subscribed repositories",
 				"/help — Show this message",
 			].join("\n");
 			await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, html, {
-				inline_keyboard: [[{ text: "Browse Repositories", callback_data: "p:0" }]],
+				inline_keyboard: [
+					[{ text: "Browse Repositories", callback_data: "p:0" }],
+					[
+						{ text: "🟢 Open Issues", callback_data: "i:0" },
+						{ text: "🟣 Open PRs", callback_data: "pr:0" },
+					],
+				],
 			});
 			break;
 		}
@@ -588,11 +896,39 @@ async function handleCommand(message: TelegramMessage, env: Env): Promise<void> 
 			await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, view.text, view.replyMarkup);
 			break;
 		}
+		case "/issues": {
+			try {
+				await renderOpenIssues(env, chatId, 0);
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				logError("failed to fetch open GitHub issues", { error: reason });
+				await sendTelegramMessage(
+					env.TELEGRAM_BOT_TOKEN,
+					chatId,
+					`Could not load open issues from GitHub:\n<code>${escapeHtml(truncateText(reason, 300))}</code>`,
+				);
+			}
+			break;
+		}
+		case "/prs": {
+			try {
+				await renderOpenPullRequests(env, chatId, 0);
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				logError("failed to fetch open GitHub pull requests", { error: reason });
+				await sendTelegramMessage(
+					env.TELEGRAM_BOT_TOKEN,
+					chatId,
+					`Could not load open pull requests from GitHub:\n<code>${escapeHtml(truncateText(reason, 300))}</code>`,
+				);
+			}
+			break;
+		}
 		default: {
 			await sendTelegramMessage(
 				env.TELEGRAM_BOT_TOKEN,
 				chatId,
-				"Unknown command. Use /repos to pick repositories or /list to view active alerts.",
+				"Unknown command. Use /repos, /list, /issues, or /prs.",
 			);
 		}
 	}
@@ -683,6 +1019,40 @@ async function handleCallbackQuery(query: TelegramCallbackQuery, env: Env): Prom
 			view.replyMarkup,
 		);
 		await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, query.id, "Repository unmuted");
+		return;
+	}
+
+	if (action === "i") {
+		const page = Number.parseInt(parts[1] ?? "0", 10);
+		try {
+			await renderOpenIssues(env, chatId, Number.isFinite(page) ? page : 0, messageId);
+			await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, query.id);
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			logError("failed to refresh open GitHub issues", { error: reason });
+			await answerCallbackQuery(
+				env.TELEGRAM_BOT_TOKEN,
+				query.id,
+				"Failed to load issues — check Worker logs",
+			);
+		}
+		return;
+	}
+
+	if (action === "pr") {
+		const page = Number.parseInt(parts[1] ?? "0", 10);
+		try {
+			await renderOpenPullRequests(env, chatId, Number.isFinite(page) ? page : 0, messageId);
+			await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, query.id);
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			logError("failed to refresh open GitHub pull requests", { error: reason });
+			await answerCallbackQuery(
+				env.TELEGRAM_BOT_TOKEN,
+				query.id,
+				"Failed to load PRs — check Worker logs",
+			);
+		}
 		return;
 	}
 

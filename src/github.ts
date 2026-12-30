@@ -1,11 +1,12 @@
 import { createGitHubAppJwt } from "./crypto.ts";
 import type { RepoInput } from "./db.ts";
-import { logWarn } from "./logger.ts";
+import { logError, logWarn } from "./logger.ts";
 
 const GITHUB_API_BASE = "https://api.github.com";
 const GITHUB_API_VERSION = "2022-11-28";
 const GITHUB_USER_AGENT = "gh-issue-bot-worker";
 const MAX_PAGES = 20;
+const MAX_OPEN_ITEMS_PAGES = 3;
 const REPO_FULL_NAME_PATTERN = /^[^/\s]+\/[^/\s]+$/;
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
 const PASSING_CHECK_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
@@ -197,6 +198,66 @@ export interface CommitChecksEvaluation {
 	skippedOrNeutralCount: number;
 	checks: Array<CheckSummaryItem>;
 	reason?: string;
+}
+
+export interface RepoFetchTarget {
+	repoId: number;
+	fullName: string;
+	installationId: number;
+}
+
+export interface GitHubOpenIssueItem {
+	repoFullName: string;
+	number: number;
+	title: string;
+	htmlUrl: string;
+	authorLogin: string;
+	labels: Array<string>;
+}
+
+export interface GitHubOpenPullRequestItem {
+	repoFullName: string;
+	number: number;
+	title: string;
+	htmlUrl: string;
+	authorLogin: string;
+	draft: boolean;
+	headRef?: string;
+	baseRef?: string;
+	labels: Array<string>;
+}
+
+export interface OpenItemsFetchResult<T> {
+	items: Array<T>;
+	failedRepos: Array<string>;
+}
+
+interface GitHubRestIssueItem {
+	number: number;
+	title?: string;
+	html_url?: string;
+	user?: {
+		login?: string;
+	};
+	labels?: Array<GitHubIssueLabel>;
+	pull_request?: unknown;
+}
+
+interface GitHubRestPullRequestItem {
+	number: number;
+	title?: string;
+	html_url?: string;
+	draft?: boolean;
+	user?: {
+		login?: string;
+	};
+	labels?: Array<GitHubIssueLabel>;
+	head?: {
+		ref?: string;
+	};
+	base?: {
+		ref?: string;
+	};
 }
 
 function githubHeaders(token: string): HeadersInit {
@@ -555,4 +616,200 @@ export async function evaluateCommitChecks(
 		skippedOrNeutralCount,
 		checks,
 	};
+}
+
+function extractLabelNames(labels: Array<GitHubIssueLabel> | undefined): Array<string> {
+	return (labels ?? [])
+		.map((label) => label.name?.trim())
+		.filter((name): name is string => Boolean(name));
+}
+
+async function listOpenIssuesForRepo(
+	installationToken: string,
+	repoFullName: string,
+): Promise<Array<GitHubOpenIssueItem>> {
+	const repoPath = encodeRepoPath(repoFullName);
+	const items: Array<GitHubOpenIssueItem> = [];
+
+	for (let page = 1; page <= MAX_OPEN_ITEMS_PAGES; page++) {
+		const batch = await githubFetchJson<Array<GitHubRestIssueItem>>(
+			`${GITHUB_API_BASE}/repos/${repoPath}/issues?state=open&per_page=100&page=${page}`,
+			{ method: "GET", headers: githubHeaders(installationToken) },
+		);
+		for (const issue of batch) {
+			// GitHub's /issues endpoint also returns pull requests; skip them here.
+			if (issue.pull_request !== undefined) {
+				continue;
+			}
+			items.push({
+				repoFullName,
+				number: issue.number,
+				title: issue.title ?? "(untitled issue)",
+				htmlUrl: issue.html_url ?? "",
+				authorLogin: issue.user?.login?.trim() || "unknown",
+				labels: extractLabelNames(issue.labels),
+			});
+		}
+		if (batch.length < 100) {
+			break;
+		}
+	}
+
+	return items;
+}
+
+async function listOpenPullRequestsForRepo(
+	installationToken: string,
+	repoFullName: string,
+): Promise<Array<GitHubOpenPullRequestItem>> {
+	const repoPath = encodeRepoPath(repoFullName);
+	const items: Array<GitHubOpenPullRequestItem> = [];
+
+	for (let page = 1; page <= MAX_OPEN_ITEMS_PAGES; page++) {
+		const batch = await githubFetchJson<Array<GitHubRestPullRequestItem>>(
+			`${GITHUB_API_BASE}/repos/${repoPath}/pulls?state=open&per_page=100&page=${page}`,
+			{ method: "GET", headers: githubHeaders(installationToken) },
+		);
+		for (const pr of batch) {
+			items.push({
+				repoFullName,
+				number: pr.number,
+				title: pr.title ?? "(untitled pull request)",
+				htmlUrl: pr.html_url ?? "",
+				authorLogin: pr.user?.login?.trim() || "unknown",
+				draft: Boolean(pr.draft),
+				headRef: pr.head?.ref,
+				baseRef: pr.base?.ref,
+				labels: extractLabelNames(pr.labels),
+			});
+		}
+		if (batch.length < 100) {
+			break;
+		}
+	}
+
+	return items;
+}
+
+async function fetchOpenItemsAcrossRepos<T extends { repoFullName: string; number: number }>(
+	appId: string,
+	privateKeyPem: string,
+	repos: Array<RepoFetchTarget>,
+	allowedAccountsRaw: string | undefined,
+	fetcher: (installationToken: string, repoFullName: string) => Promise<Array<T>>,
+): Promise<OpenItemsFetchResult<T>> {
+	const allowedAccounts = parseAllowedGitHubAccounts(allowedAccountsRaw);
+	if (allowedAccounts.size === 0) {
+		logWarn("ALLOWED_GITHUB_ACCOUNTS is empty; refusing to fetch open items");
+		return { items: [], failedRepos: [] };
+	}
+
+	const byInstallation = new Map<number, Array<RepoFetchTarget>>();
+	for (const repo of repos) {
+		if (!isValidRepoFullName(repo.fullName)) {
+			continue;
+		}
+		const owner = repo.fullName.split("/")[0]?.toLowerCase() ?? "";
+		if (!owner || !allowedAccounts.has(owner)) {
+			logWarn("skipped non-allowlisted repo when fetching open items", {
+				repoId: repo.repoId,
+				repoFullName: repo.fullName,
+				account: owner || null,
+			});
+			continue;
+		}
+		const group = byInstallation.get(repo.installationId) ?? [];
+		group.push(repo);
+		byInstallation.set(repo.installationId, group);
+	}
+
+	if (byInstallation.size === 0) {
+		return { items: [], failedRepos: [] };
+	}
+
+	const jwt = await createGitHubAppJwt(appId, privateKeyPem);
+	const allItems: Array<T> = [];
+	const failedRepos: Array<string> = [];
+
+	await Promise.all(
+		Array.from(byInstallation.entries()).map(async ([installationId, groupRepos]) => {
+			let token: string;
+			try {
+				token = await createInstallationToken(jwt, installationId);
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				logError("failed to mint installation token for open items fetch", {
+					installationId,
+					error: reason,
+				});
+				for (const repo of groupRepos) {
+					failedRepos.push(repo.fullName);
+				}
+				return;
+			}
+
+			const results = await Promise.allSettled(
+				groupRepos.map(async (repo) => ({
+					repoFullName: repo.fullName,
+					items: await fetcher(token, repo.fullName),
+				})),
+			);
+
+			for (let idx = 0; idx < results.length; idx++) {
+				const result = results[idx];
+				const repo = groupRepos[idx];
+				if (result.status === "fulfilled") {
+					allItems.push(...result.value.items);
+				} else {
+					logError("failed to fetch open items for repo", {
+						repoId: repo.repoId,
+						repoFullName: repo.fullName,
+						error: result.reason instanceof Error ? result.reason.message : String(result.reason),
+					});
+					failedRepos.push(repo.fullName);
+				}
+			}
+		}),
+	);
+
+	allItems.sort((a, b) => {
+		const repoCmp = a.repoFullName.toLowerCase().localeCompare(b.repoFullName.toLowerCase());
+		if (repoCmp !== 0) {
+			return repoCmp;
+		}
+		return b.number - a.number;
+	});
+	failedRepos.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+
+	return { items: allItems, failedRepos };
+}
+
+export async function fetchOpenIssuesForRepos(
+	appId: string,
+	privateKeyPem: string,
+	repos: Array<RepoFetchTarget>,
+	allowedAccountsRaw: string | undefined,
+): Promise<OpenItemsFetchResult<GitHubOpenIssueItem>> {
+	return fetchOpenItemsAcrossRepos(
+		appId,
+		privateKeyPem,
+		repos,
+		allowedAccountsRaw,
+		listOpenIssuesForRepo,
+	);
+}
+
+export async function fetchOpenPullRequestsForRepos(
+	appId: string,
+	privateKeyPem: string,
+	repos: Array<RepoFetchTarget>,
+	allowedAccountsRaw: string | undefined,
+): Promise<OpenItemsFetchResult<GitHubOpenPullRequestItem>> {
+	return fetchOpenItemsAcrossRepos(
+		appId,
+		privateKeyPem,
+		repos,
+		allowedAccountsRaw,
+		listOpenPullRequestsForRepo,
+	);
 }
