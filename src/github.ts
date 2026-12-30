@@ -9,7 +9,6 @@ const MAX_PAGES = 20;
 const MAX_OPEN_ITEMS_PAGES = 3;
 const REPO_FULL_NAME_PATTERN = /^[^/\s]+\/[^/\s]+$/;
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
-const PASSING_CHECK_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
 
 export type GitHubCheckTriggerEvent = "check_run" | "check_suite" | "status";
 
@@ -112,9 +111,26 @@ export interface GitHubCheckRunWebhookPayload {
 		head_sha?: string;
 		status?: string;
 		conclusion?: string | null;
+		html_url?: string;
+		details_url?: string;
 		check_suite?: {
+			id?: number;
+			head_branch?: string | null;
 			head_sha?: string;
 		};
+	};
+}
+
+export interface GitHubCheckSuiteHeadCommit {
+	id?: string;
+	message?: string;
+	author?: {
+		name?: string;
+		email?: string;
+	};
+	committer?: {
+		name?: string;
+		email?: string;
 	};
 }
 
@@ -126,9 +142,11 @@ export interface GitHubCheckSuiteWebhookPayload {
 	};
 	check_suite?: {
 		id?: number;
+		head_branch?: string | null;
 		head_sha?: string;
 		status?: string;
 		conclusion?: string | null;
+		head_commit?: GitHubCheckSuiteHeadCommit | null;
 	};
 }
 
@@ -136,10 +154,43 @@ export interface GitHubStatusWebhookPayload {
 	sha?: string;
 	state?: string;
 	context?: string;
+	target_url?: string | null;
 	repository?: GitHubWebhookRepository;
 	installation?: {
 		id?: number;
 	};
+	branches?: Array<{
+		name?: string;
+		commit?: {
+			sha?: string;
+		};
+	}>;
+	commit?: {
+		sha?: string;
+		html_url?: string;
+		commit?: {
+			message?: string;
+			author?: {
+				name?: string;
+			};
+		};
+		author?: {
+			login?: string;
+			html_url?: string;
+		} | null;
+	};
+}
+
+export interface CommitCheckContext {
+	sha: string;
+	branch?: string;
+	commitMessage?: string;
+	author?: {
+		login?: string;
+		htmlUrl?: string;
+		name?: string;
+	};
+	htmlUrl?: string;
 }
 
 export interface GitHubPullRequestSummary {
@@ -166,6 +217,8 @@ interface GitHubCheckRunItem {
 	name?: string;
 	status?: string;
 	conclusion?: string | null;
+	html_url?: string;
+	details_url?: string;
 	app?: {
 		name?: string;
 	};
@@ -176,9 +229,25 @@ interface GitHubCheckRunsResponse {
 	check_runs: Array<GitHubCheckRunItem>;
 }
 
+interface GitHubCheckSuiteItem {
+	id: number;
+	head_branch?: string | null;
+	head_sha?: string;
+	status?: string;
+	conclusion?: string | null;
+	latest_check_runs_count?: number;
+	head_commit?: GitHubCheckSuiteHeadCommit | null;
+}
+
+interface GitHubCheckSuitesResponse {
+	total_count: number;
+	check_suites: Array<GitHubCheckSuiteItem>;
+}
+
 interface GitHubCommitStatusItem {
 	context?: string;
 	state?: string;
+	target_url?: string | null;
 }
 
 interface GitHubCombinedStatusResponse {
@@ -187,16 +256,36 @@ interface GitHubCombinedStatusResponse {
 	statuses: Array<GitHubCommitStatusItem>;
 }
 
+export type CheckItemStatus =
+	| "success"
+	| "failure"
+	| "timed_out"
+	| "startup_failure"
+	| "error"
+	| "cancelled"
+	| "action_required"
+	| "stale"
+	| "neutral"
+	| "skipped";
+
+export type CommitChecksOutcome = "passed" | "failed" | "cancelled";
+
 export interface CheckSummaryItem {
 	name: string;
-	status: "success" | "neutral" | "skipped";
+	status: CheckItemStatus;
+	url?: string;
 }
 
 export interface CommitChecksEvaluation {
+	completed: boolean;
+	outcome?: CommitChecksOutcome;
 	allPassed: boolean;
 	passedCount: number;
+	failedCount: number;
+	cancelledOrActionCount: number;
 	skippedOrNeutralCount: number;
 	checks: Array<CheckSummaryItem>;
+	resultKey: string;
 	reason?: string;
 }
 
@@ -412,10 +501,6 @@ export function isGitHubStatusPayload(value: unknown): value is GitHubStatusWebh
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function isPassingCheckConclusion(conclusion: string | null | undefined): boolean {
-	return typeof conclusion === "string" && PASSING_CHECK_CONCLUSIONS.has(conclusion.toLowerCase());
-}
-
 export function isValidRepoFullName(repoFullName: string | undefined): repoFullName is string {
 	return typeof repoFullName === "string" && REPO_FULL_NAME_PATTERN.test(repoFullName);
 }
@@ -506,10 +591,124 @@ async function getCombinedStatusForRef(
 	);
 }
 
+function sanitizeHttpUrl(url: string | null | undefined): string | undefined {
+	const trimmed = url?.trim();
+	if (!trimmed) {
+		return undefined;
+	}
+	if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+		return trimmed;
+	}
+	return undefined;
+}
+
+function checkStatusPriority(status: CheckItemStatus): number {
+	switch (status) {
+		case "failure":
+		case "timed_out":
+		case "startup_failure":
+		case "error": {
+			return 0;
+		}
+		case "action_required":
+		case "cancelled":
+		case "stale": {
+			return 1;
+		}
+		case "success": {
+			return 2;
+		}
+		case "neutral":
+		case "skipped": {
+			return 3;
+		}
+	}
+}
+
+async function computeResultKey(tokens: Array<string>): Promise<string> {
+	const canonical = [...tokens].sort().join("|");
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
+	return Array.from(new Uint8Array(digest))
+		.map((byte) => byte.toString(16).padStart(2, "0"))
+		.join("");
+}
+
+/**
+ * Best-effort lookup of branch, commit message, and author name from a commit's check suites
+ * using the existing `Checks: Read-only` permission. Returns partial metadata or empty object on error.
+ */
+export async function fetchCommitContextFromCheckSuites(
+	installationToken: string,
+	repoFullName: string,
+	headSha: string,
+): Promise<Partial<CommitCheckContext>> {
+	const repoPath = encodeRepoPath(repoFullName);
+	let data: GitHubCheckSuitesResponse;
+	try {
+		data = await githubFetchJson<GitHubCheckSuitesResponse>(
+			`${GITHUB_API_BASE}/repos/${repoPath}/commits/${encodeURIComponent(headSha)}/check-suites?per_page=100`,
+			{ method: "GET", headers: githubHeaders(installationToken) },
+		);
+	} catch (error: unknown) {
+		if (error instanceof GitHubApiError && (error.status === 403 || error.status === 404)) {
+			return {};
+		}
+		logWarn("failed to fetch check suites for commit metadata", {
+			repoFullName,
+			headSha,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return {};
+	}
+
+	let branch: string | undefined;
+	let commitMessage: string | undefined;
+	let authorName: string | undefined;
+
+	for (const suite of data.check_suites ?? []) {
+		if (!branch && suite.head_branch?.trim()) {
+			branch = suite.head_branch.trim();
+		}
+		if (!commitMessage && suite.head_commit?.message?.trim()) {
+			commitMessage = suite.head_commit.message.trim();
+		}
+		if (!authorName) {
+			const candidate =
+				suite.head_commit?.author?.name?.trim() || suite.head_commit?.committer?.name?.trim();
+			if (candidate) {
+				authorName = candidate;
+			}
+		}
+		if (branch && commitMessage && authorName) {
+			break;
+		}
+	}
+
+	return {
+		...(branch ? { branch } : null),
+		...(commitMessage ? { commitMessage } : null),
+		...(authorName ? { author: { name: authorName } } : null),
+	};
+}
+
+function incompleteCommitChecksEvaluation(reason: string): CommitChecksEvaluation {
+	return {
+		completed: false,
+		allPassed: false,
+		passedCount: 0,
+		failedCount: 0,
+		cancelledOrActionCount: 0,
+		skippedOrNeutralCount: 0,
+		checks: [],
+		resultKey: "",
+		reason,
+	};
+}
+
 /**
  * Evaluates both GitHub Check Runs (`filter=latest`) and Commit Statuses for `headSha`.
- * Returns `allPassed: true` only when every check run and commit status has completed
- * with a passing result and at least one check succeeded.
+ * Returns `completed: true` once every check run and commit status has finished (whether passed,
+ * failed, or cancelled) and at least one actionable check ran.
  */
 export async function evaluateCommitChecks(
 	installationToken: string,
@@ -543,78 +742,130 @@ export async function evaluateCommitChecks(
 		}),
 	]);
 
-	let passedCount = 0;
-	let skippedOrNeutralCount = 0;
-	const checks: Array<CheckSummaryItem> = [];
-
 	for (const run of checkRuns ?? []) {
 		if (run.status?.toLowerCase() !== "completed") {
-			return {
-				allPassed: false,
-				passedCount,
-				skippedOrNeutralCount,
-				checks,
-				reason: "check_run_pending",
-			};
-		}
-		const conclusion = (run.conclusion ?? "").toLowerCase();
-		const name = run.name?.trim() || run.app?.name?.trim() || "Check";
-		if (conclusion === "success") {
-			passedCount++;
-			checks.push({ name, status: "success" });
-		} else if (conclusion === "neutral" || conclusion === "skipped") {
-			skippedOrNeutralCount++;
-			checks.push({ name, status: conclusion });
-		} else {
-			return {
-				allPassed: false,
-				passedCount,
-				skippedOrNeutralCount,
-				checks,
-				reason: "check_run_failed",
-			};
+			return incompleteCommitChecksEvaluation("check_run_pending");
 		}
 	}
 
 	if (combinedStatus && combinedStatus.total_count > 0) {
-		const state = combinedStatus.state.toLowerCase();
-		if (state !== "success") {
-			return {
-				allPassed: false,
-				passedCount,
-				skippedOrNeutralCount,
-				checks,
-				reason: state === "pending" ? "status_pending" : "status_failed",
-			};
-		}
 		if (combinedStatus.statuses.length > 0) {
 			for (const status of combinedStatus.statuses) {
-				passedCount++;
-				checks.push({
-					name: status.context?.trim() || "Commit status",
-					status: "success",
-				});
+				if ((status.state ?? "").toLowerCase() === "pending") {
+					return incompleteCommitChecksEvaluation("status_pending");
+				}
 			}
-		} else {
-			passedCount += combinedStatus.total_count;
+		} else if (combinedStatus.state.toLowerCase() === "pending") {
+			return incompleteCommitChecksEvaluation("status_pending");
 		}
 	}
 
-	if (passedCount === 0) {
-		return {
-			allPassed: false,
-			passedCount,
-			skippedOrNeutralCount,
-			checks,
-			reason: "no_successful_checks",
-		};
+	let passedCount = 0;
+	let failedCount = 0;
+	let cancelledOrActionCount = 0;
+	let skippedOrNeutralCount = 0;
+	const checks: Array<CheckSummaryItem> = [];
+	const fingerprintTokens: Array<string> = [];
+
+	for (const run of checkRuns ?? []) {
+		const conclusion = (run.conclusion ?? "").toLowerCase();
+		const name = run.name?.trim() || run.app?.name?.trim() || "Check";
+		const url = sanitizeHttpUrl(run.html_url) ?? sanitizeHttpUrl(run.details_url);
+		let status: CheckItemStatus;
+
+		if (conclusion === "success") {
+			passedCount++;
+			status = "success";
+		} else if (conclusion === "neutral" || conclusion === "skipped") {
+			skippedOrNeutralCount++;
+			status = conclusion;
+		} else if (
+			conclusion === "failure" ||
+			conclusion === "timed_out" ||
+			conclusion === "startup_failure"
+		) {
+			failedCount++;
+			status = conclusion;
+		} else if (
+			conclusion === "cancelled" ||
+			conclusion === "action_required" ||
+			conclusion === "stale"
+		) {
+			cancelledOrActionCount++;
+			status = conclusion;
+		} else {
+			failedCount++;
+			status = "failure";
+		}
+
+		checks.push({ name, status, ...(url ? { url } : null) });
+		fingerprintTokens.push(`run:${run.id}:${conclusion || "unknown"}`);
 	}
 
+	if (combinedStatus && combinedStatus.total_count > 0) {
+		if (combinedStatus.statuses.length > 0) {
+			for (const item of combinedStatus.statuses) {
+				const state = (item.state ?? "").toLowerCase();
+				const name = item.context?.trim() || "Commit status";
+				const url = sanitizeHttpUrl(item.target_url);
+				let status: CheckItemStatus;
+
+				if (state === "success") {
+					passedCount++;
+					status = "success";
+				} else if (state === "error") {
+					failedCount++;
+					status = "error";
+				} else {
+					failedCount++;
+					status = "failure";
+				}
+
+				checks.push({ name, status, ...(url ? { url } : null) });
+				fingerprintTokens.push(`status:${name}:${state || "unknown"}`);
+			}
+		} else {
+			const state = combinedStatus.state.toLowerCase();
+			if (state === "success") {
+				passedCount += combinedStatus.total_count;
+			} else {
+				failedCount += combinedStatus.total_count;
+			}
+			fingerprintTokens.push(`combined:${state}:${combinedStatus.total_count}`);
+		}
+	}
+
+	const totalChecks = passedCount + failedCount + cancelledOrActionCount + skippedOrNeutralCount;
+	if (totalChecks === 0) {
+		return incompleteCommitChecksEvaluation("no_checks");
+	}
+	if (passedCount === 0 && failedCount === 0 && cancelledOrActionCount === 0) {
+		return incompleteCommitChecksEvaluation("no_actionable_checks");
+	}
+
+	checks.sort((a, b) => checkStatusPriority(a.status) - checkStatusPriority(b.status));
+
+	let outcome: CommitChecksOutcome;
+	if (failedCount > 0) {
+		outcome = "failed";
+	} else if (cancelledOrActionCount > 0) {
+		outcome = "cancelled";
+	} else {
+		outcome = "passed";
+	}
+
+	const resultKey = await computeResultKey(fingerprintTokens);
+
 	return {
-		allPassed: true,
+		completed: true,
+		outcome,
+		allPassed: outcome === "passed",
 		passedCount,
+		failedCount,
+		cancelledOrActionCount,
 		skippedOrNeutralCount,
 		checks,
+		resultKey,
 	};
 }
 

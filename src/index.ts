@@ -1,34 +1,36 @@
 import { env } from "cloudflare:workers";
 import { timingSafeEqualStrings, verifyGitHubSignature } from "./crypto.ts";
 import {
-	claimPrChecksNotification,
+	claimCommitChecksNotification,
 	getCachedRepoById,
-	hasNotifiedPrChecks,
+	hasNotifiedCommitChecks,
 	listSubscriberChatIdsForRepo,
-	releasePrChecksNotification,
+	releaseCommitChecksNotification,
 	updateSubscriptionRepoName,
 } from "./db.ts";
-import type { GitHubCheckTriggerEvent } from "./github.ts";
+import type { CommitCheckContext, GitHubCheckTriggerEvent } from "./github.ts";
 import {
 	evaluateCommitChecks,
+	fetchCommitContextFromCheckSuites,
 	getInstallationAccessToken,
 	isGitHubCheckRunPayload,
 	isGitHubCheckSuitePayload,
 	isGitHubIssuePayload,
 	isGitHubPullRequestPayload,
 	isGitHubStatusPayload,
-	isPassingCheckConclusion,
 	isValidCommitSha,
 	isValidRepoFullName,
 	listOpenPullRequestsForCommit,
 	parseAllowedGitHubAccounts,
 	parseNotifyActions,
 } from "./github.ts";
+import type { LogFields } from "./logger.ts";
 import { logError, logInfo, logWarn } from "./logger.ts";
 import type { InlineKeyboardMarkup, TelegramUpdate } from "./telegram.ts";
 import {
+	formatCommitChecksNotification,
 	formatIssueNotification,
-	formatPullRequestChecksPassedNotification,
+	formatPullRequestChecksNotification,
 	formatPullRequestNotification,
 	handleTelegramUpdate,
 	sendTelegramMessage,
@@ -84,6 +86,10 @@ async function handleGitHubCheckEvent(
 	let ownerLogin: string;
 	let headSha: string | undefined;
 	let installationId: number | undefined;
+	let branch: string | undefined;
+	let commitMessage: string | undefined;
+	let commitAuthor: CommitCheckContext["author"];
+	let commitHtmlUrl: string | undefined;
 
 	if (event === "check_run") {
 		if (!isGitHubCheckRunPayload(parsed)) {
@@ -92,14 +98,6 @@ async function handleGitHubCheckEvent(
 		const action = (parsed.action ?? "").toLowerCase();
 		if (action !== "completed") {
 			return Response.json({ ok: true, ignored: true, event, action });
-		}
-		if (!isPassingCheckConclusion(parsed.check_run?.conclusion)) {
-			return Response.json({
-				ok: true,
-				ignored: true,
-				event,
-				conclusion: parsed.check_run?.conclusion ?? null,
-			});
 		}
 		repoId = parsed.repository?.id;
 		repoFullName = parsed.repository?.full_name;
@@ -110,6 +108,7 @@ async function handleGitHubCheckEvent(
 		).toLowerCase();
 		headSha = parsed.check_run?.head_sha ?? parsed.check_run?.check_suite?.head_sha;
 		installationId = parsed.installation?.id;
+		branch = parsed.check_run?.check_suite?.head_branch ?? undefined;
 	} else if (event === "check_suite") {
 		if (!isGitHubCheckSuitePayload(parsed)) {
 			return Response.json({ error: "Invalid payload" }, { status: 400 });
@@ -117,14 +116,6 @@ async function handleGitHubCheckEvent(
 		const action = (parsed.action ?? "").toLowerCase();
 		if (action !== "completed") {
 			return Response.json({ ok: true, ignored: true, event, action });
-		}
-		if (!isPassingCheckConclusion(parsed.check_suite?.conclusion)) {
-			return Response.json({
-				ok: true,
-				ignored: true,
-				event,
-				conclusion: parsed.check_suite?.conclusion ?? null,
-			});
 		}
 		repoId = parsed.repository?.id;
 		repoFullName = parsed.repository?.full_name;
@@ -135,13 +126,21 @@ async function handleGitHubCheckEvent(
 		).toLowerCase();
 		headSha = parsed.check_suite?.head_sha;
 		installationId = parsed.installation?.id;
+		branch = parsed.check_suite?.head_branch ?? undefined;
+		commitMessage = parsed.check_suite?.head_commit?.message;
+		const authorName =
+			parsed.check_suite?.head_commit?.author?.name ??
+			parsed.check_suite?.head_commit?.committer?.name;
+		if (authorName) {
+			commitAuthor = { name: authorName };
+		}
 	} else {
 		if (!isGitHubStatusPayload(parsed)) {
 			return Response.json({ error: "Invalid payload" }, { status: 400 });
 		}
 		const state = (parsed.state ?? "").toLowerCase();
-		if (state !== "success") {
-			return Response.json({ ok: true, ignored: true, event, state });
+		if (state === "pending" || state.length === 0) {
+			return Response.json({ ok: true, ignored: true, event, state: state || null });
 		}
 		repoId = parsed.repository?.id;
 		repoFullName = parsed.repository?.full_name;
@@ -152,6 +151,23 @@ async function handleGitHubCheckEvent(
 		).toLowerCase();
 		headSha = parsed.sha;
 		installationId = parsed.installation?.id;
+		const normalizedSha = headSha?.toLowerCase();
+		const matchingBranch = parsed.branches?.find(
+			(item) => item.commit?.sha?.toLowerCase() === normalizedSha && item.name,
+		);
+		branch = matchingBranch?.name ?? parsed.branches?.[0]?.name;
+		commitMessage = parsed.commit?.commit?.message;
+		commitHtmlUrl = parsed.commit?.html_url;
+		const authorLogin = parsed.commit?.author?.login;
+		const authorUrl = parsed.commit?.author?.html_url;
+		const authorName = parsed.commit?.commit?.author?.name;
+		if (authorLogin || authorName) {
+			commitAuthor = {
+				...(authorLogin ? { login: authorLogin } : null),
+				...(authorUrl ? { htmlUrl: authorUrl } : null),
+				...(authorName ? { name: authorName } : null),
+			};
+		}
 	}
 
 	if (repoId === undefined) {
@@ -210,31 +226,9 @@ async function handleGitHubCheckEvent(
 		installationId,
 	);
 
-	const openPrs = await listOpenPullRequestsForCommit(installationToken, repoFullName, headSha);
-	if (openPrs.length === 0) {
-		logInfo("no open pull requests match commit for check event", {
-			deliveryId,
-			event,
-			repoId,
-			repoFullName,
-			headSha,
-		});
-		return Response.json({ ok: true, ignored: true, reason: "no_open_pr_for_commit" });
-	}
-
-	const pendingPrs = [];
-	for (const pr of openPrs) {
-		if (!(await hasNotifiedPrChecks(env.DB, repoId, pr.number, headSha))) {
-			pendingPrs.push(pr);
-		}
-	}
-	if (pendingPrs.length === 0) {
-		return Response.json({ ok: true, ignored: true, reason: "already_notified" });
-	}
-
 	const evaluation = await evaluateCommitChecks(installationToken, repoFullName, headSha, event);
-	if (!evaluation.allPassed) {
-		logInfo("PR checks not all passed yet", {
+	if (!evaluation.completed) {
+		logInfo("commit checks not completed yet", {
 			deliveryId,
 			event,
 			repoId,
@@ -245,22 +239,33 @@ async function handleGitHubCheckEvent(
 		return Response.json({
 			ok: true,
 			ignored: true,
-			reason: evaluation.reason ?? "checks_not_all_passed",
+			reason: evaluation.reason ?? "checks_not_completed",
 		});
 	}
 
+	const openPrs = await listOpenPullRequestsForCommit(installationToken, repoFullName, headSha);
+
 	let totalSent = 0;
-	let attemptedPrs = 0;
-	let failedPrs = 0;
+	let attemptedTargets = 0;
+	let failedTargets = 0;
 
-	for (const pr of pendingPrs) {
-		const claimed = await claimPrChecksNotification(env.DB, repoId, pr.number, headSha);
+	const deliverTargetNotification = async (
+		targetKey: string,
+		notification: { html: string; replyMarkup?: InlineKeyboardMarkup },
+		logFields: LogFields,
+	): Promise<void> => {
+		const claimed = await claimCommitChecksNotification(
+			env.DB,
+			repoId,
+			targetKey,
+			headSha,
+			evaluation.resultKey,
+		);
 		if (!claimed) {
-			continue;
+			return;
 		}
-		attemptedPrs++;
+		attemptedTargets++;
 
-		const notification = formatPullRequestChecksPassedNotification(repoFullName, pr, evaluation);
 		const results = await Promise.allSettled(
 			chatIds.map((chatId) =>
 				sendTelegramMessage(
@@ -272,43 +277,88 @@ async function handleGitHubCheckEvent(
 			),
 		);
 
-		let sentForPr = 0;
+		let sentForTarget = 0;
 		for (const result of results) {
 			if (result.status === "fulfilled") {
-				sentForPr++;
+				sentForTarget++;
 			} else {
 				logError("failed to deliver Telegram notification", {
 					deliveryId,
 					event,
 					repoId,
-					prNumber: pr.number,
+					targetKey,
 					error: result.reason instanceof Error ? result.reason.message : String(result.reason),
 				});
 			}
 		}
 
-		if (sentForPr === 0 && chatIds.length > 0) {
-			failedPrs++;
-			await releasePrChecksNotification(env.DB, repoId, pr.number, headSha);
+		if (sentForTarget === 0 && chatIds.length > 0) {
+			failedTargets++;
+			await releaseCommitChecksNotification(
+				env.DB,
+				repoId,
+				targetKey,
+				headSha,
+				evaluation.resultKey,
+			);
 		} else {
-			totalSent += sentForPr;
-			logInfo("processed PR checks passed notification", {
+			totalSent += sentForTarget;
+			logInfo("processed commit checks notification", {
 				deliveryId,
 				event,
 				repoId,
 				repoFullName,
-				prNumber: pr.number,
+				targetKey,
 				headSha,
+				outcome: evaluation.outcome ?? null,
 				subscribers: chatIds.length,
-				notified: sentForPr,
+				notified: sentForTarget,
+				...logFields,
 			});
+		}
+	};
+
+	if (openPrs.length > 0) {
+		for (const pr of openPrs) {
+			const targetKey = `pr:${pr.number}`;
+			if (await hasNotifiedCommitChecks(env.DB, repoId, targetKey, headSha, evaluation.resultKey)) {
+				continue;
+			}
+			const notification = formatPullRequestChecksNotification(repoFullName, pr, evaluation);
+			await deliverTargetNotification(targetKey, notification, { prNumber: pr.number });
+		}
+	} else {
+		const targetKey = "commit";
+		if (
+			!(await hasNotifiedCommitChecks(env.DB, repoId, targetKey, headSha, evaluation.resultKey))
+		) {
+			if (!branch || !commitMessage || !commitAuthor) {
+				const suiteContext = await fetchCommitContextFromCheckSuites(
+					installationToken,
+					repoFullName,
+					headSha,
+				);
+				branch ??= suiteContext.branch;
+				commitMessage ??= suiteContext.commitMessage;
+				commitAuthor ??= suiteContext.author;
+			}
+
+			const commitContext: CommitCheckContext = {
+				sha: headSha,
+				...(branch ? { branch } : null),
+				...(commitMessage ? { commitMessage } : null),
+				...(commitAuthor ? { author: commitAuthor } : null),
+				...(commitHtmlUrl ? { htmlUrl: commitHtmlUrl } : null),
+			};
+			const notification = formatCommitChecksNotification(repoFullName, commitContext, evaluation);
+			await deliverTargetNotification(targetKey, notification, { branch: branch ?? null });
 		}
 	}
 
-	if (attemptedPrs === 0) {
+	if (attemptedTargets === 0) {
 		return Response.json({ ok: true, ignored: true, reason: "already_notified" });
 	}
-	if (failedPrs === attemptedPrs) {
+	if (failedTargets === attemptedTargets) {
 		return Response.json({ ok: false, error: "Failed to deliver notifications" }, { status: 502 });
 	}
 

@@ -8,6 +8,8 @@ import {
 	toggleSubscription,
 } from "./db.ts";
 import type {
+	CheckSummaryItem,
+	CommitCheckContext,
 	CommitChecksEvaluation,
 	GitHubIssueWebhookPayload,
 	GitHubOpenIssueItem,
@@ -272,7 +274,7 @@ export function buildRepoPickerView(
 		"<b>GitHub Repositories</b>",
 		"",
 		`Tracking <b>${subscribedIds.size}</b> of <b>${repos.length}</b> repos.`,
-		"Tap a repo to toggle issue alerts:",
+		"Tap a repo to toggle alerts:",
 	].join("\n");
 
 	return { text, replyMarkup: { inline_keyboard: rows } };
@@ -626,7 +628,152 @@ export function formatPullRequestNotification(payload: GitHubPullRequestWebhookP
 	return { html: lines.join("\n"), replyMarkup };
 }
 
-export function formatPullRequestChecksPassedNotification(
+function formatCheckItemLine(check: CheckSummaryItem): string {
+	const isFailed =
+		check.status === "failure" ||
+		check.status === "timed_out" ||
+		check.status === "startup_failure" ||
+		check.status === "error";
+	const isWarning =
+		check.status === "cancelled" || check.status === "action_required" || check.status === "stale";
+
+	let marker: string;
+	if (check.status === "success") {
+		marker = "✓";
+	} else if (isFailed) {
+		marker = "✗";
+	} else if (isWarning) {
+		marker = "⚠";
+	} else {
+		marker = "⊘";
+	}
+
+	let suffix = "";
+	switch (check.status) {
+		case "timed_out": {
+			suffix = " (timed out)";
+			break;
+		}
+		case "startup_failure": {
+			suffix = " (startup failure)";
+			break;
+		}
+		case "error": {
+			suffix = " (error)";
+			break;
+		}
+		case "action_required": {
+			suffix = " (action required)";
+			break;
+		}
+		case "cancelled":
+		case "stale":
+		case "skipped":
+		case "neutral": {
+			suffix = ` (${check.status})`;
+			break;
+		}
+		case "success":
+		case "failure": {
+			break;
+		}
+	}
+
+	const labelHtml =
+		(isFailed || isWarning) &&
+		check.url &&
+		(check.url.startsWith("https://") || check.url.startsWith("http://"))
+			? `<a href="${escapeHtml(check.url)}">${escapeHtml(check.name)}</a>`
+			: escapeHtml(check.name);
+
+	return `• ${marker} ${labelHtml}${suffix}`;
+}
+
+function formatChecksSummaryLines(evaluation: CommitChecksEvaluation): Array<string> {
+	const summaryParts: Array<string> = [];
+	if (evaluation.failedCount > 0) {
+		summaryParts.push(`${evaluation.failedCount} failed`);
+	}
+	if (evaluation.cancelledOrActionCount > 0) {
+		const nonCancelledWarning = evaluation.checks.some(
+			(check) => check.status === "action_required" || check.status === "stale",
+		);
+		summaryParts.push(
+			nonCancelledWarning
+				? `${evaluation.cancelledOrActionCount} stopped`
+				: `${evaluation.cancelledOrActionCount} cancelled`,
+		);
+	}
+	if (evaluation.passedCount > 0) {
+		summaryParts.push(`${evaluation.passedCount} passed`);
+	}
+	if (evaluation.skippedOrNeutralCount > 0) {
+		summaryParts.push(`${evaluation.skippedOrNeutralCount} skipped/neutral`);
+	}
+
+	const lines = [`<b>Checks:</b> ${summaryParts.join(", ")}`];
+
+	if (evaluation.checks.length > 0) {
+		const displayed = evaluation.checks.slice(0, MAX_CHECKS_DISPLAYED);
+		for (const check of displayed) {
+			lines.push(formatCheckItemLine(check));
+		}
+		const remaining = evaluation.checks.length - displayed.length;
+		if (remaining > 0) {
+			lines.push(`• …and ${remaining} more`);
+		}
+	}
+
+	return lines;
+}
+
+function resolveChecksOutcome(
+	evaluation: CommitChecksEvaluation,
+): "passed" | "failed" | "cancelled" {
+	if (evaluation.outcome) {
+		return evaluation.outcome;
+	}
+	if (evaluation.failedCount > 0) {
+		return "failed";
+	}
+	if (evaluation.cancelledOrActionCount > 0) {
+		return "cancelled";
+	}
+	return "passed";
+}
+
+function formatCommitAuthor(author: CommitCheckContext["author"]): string | undefined {
+	if (!author) {
+		return undefined;
+	}
+	const login = author.login?.trim();
+	const url = author.htmlUrl?.trim();
+	if (login && url && (url.startsWith("https://") || url.startsWith("http://"))) {
+		return `<a href="${escapeHtml(url)}">${escapeHtml(login)}</a>`;
+	}
+	if (login) {
+		return `<code>${escapeHtml(login)}</code>`;
+	}
+	const name = author.name?.trim();
+	if (name) {
+		return `<code>${escapeHtml(name)}</code>`;
+	}
+	return undefined;
+}
+
+function extractCommitSubject(message: string | undefined): string | undefined {
+	if (!message) {
+		return undefined;
+	}
+	const firstLine = message
+		.replaceAll("\r\n", "\n")
+		.split("\n")
+		.map((line) => line.trim())
+		.find((line) => line.length > 0);
+	return firstLine ? truncateText(firstLine, MAX_ITEM_TITLE_LENGTH) : undefined;
+}
+
+export function formatPullRequestChecksNotification(
 	repoFullName: string,
 	pr: GitHubPullRequestSummary,
 	evaluation: CommitChecksEvaluation,
@@ -636,7 +783,18 @@ export function formatPullRequestChecksPassedNotification(
 } {
 	const prTitle = pr.title ?? "(untitled pull request)";
 	const prUrl = pr.html_url;
-	const heading = pr.draft ? "✅ All Checks Passed (Draft)" : "✅ All Checks Passed";
+	const outcome = resolveChecksOutcome(evaluation);
+	const draftSuffix = pr.draft ? " (Draft)" : "";
+
+	let heading: string;
+	if (outcome === "failed") {
+		heading = `❌ PR Checks Failed${draftSuffix}`;
+	} else if (outcome === "cancelled") {
+		heading = `⚠️ PR Checks Cancelled${draftSuffix}`;
+	} else {
+		heading = `✅ All Checks Passed${draftSuffix}`;
+	}
+
 	const numberPrefix = `#${pr.number} `;
 	const titleHtml = prUrl
 		? `<a href="${escapeHtml(prUrl)}">${escapeHtml(`${numberPrefix}${prTitle}`)}</a>`
@@ -659,24 +817,7 @@ export function formatPullRequestChecksPassedNotification(
 		);
 	}
 
-	const summaryParts = [`${evaluation.passedCount} passed`];
-	if (evaluation.skippedOrNeutralCount > 0) {
-		summaryParts.push(`${evaluation.skippedOrNeutralCount} skipped/neutral`);
-	}
-	lines.push(`<b>Checks:</b> ${summaryParts.join(", ")}`);
-
-	if (evaluation.checks.length > 0) {
-		const displayed = evaluation.checks.slice(0, MAX_CHECKS_DISPLAYED);
-		for (const check of displayed) {
-			const marker = check.status === "success" ? "✓" : "⊘";
-			const suffix = check.status === "success" ? "" : ` (${check.status})`;
-			lines.push(`• ${marker} ${escapeHtml(check.name)}${suffix}`);
-		}
-		const remaining = evaluation.checks.length - displayed.length;
-		if (remaining > 0) {
-			lines.push(`• …and ${remaining} more`);
-		}
-	}
+	lines.push(...formatChecksSummaryLines(evaluation));
 
 	const replyMarkup: InlineKeyboardMarkup | undefined = prUrl
 		? {
@@ -686,6 +827,63 @@ export function formatPullRequestChecksPassedNotification(
 
 	return { html: lines.join("\n"), replyMarkup };
 }
+
+export function formatCommitChecksNotification(
+	repoFullName: string,
+	commit: CommitCheckContext,
+	evaluation: CommitChecksEvaluation,
+): {
+	html: string;
+	replyMarkup?: InlineKeyboardMarkup;
+} {
+	const outcome = resolveChecksOutcome(evaluation);
+	let heading: string;
+	if (outcome === "failed") {
+		heading = "❌ Push Checks Failed";
+	} else if (outcome === "cancelled") {
+		heading = "⚠️ Push Checks Cancelled";
+	} else {
+		heading = "✅ Push Checks Passed";
+	}
+
+	const shortSha = commit.sha.slice(0, 7);
+	const subject = extractCommitSubject(commit.commitMessage);
+	const label = subject ? `${shortSha} ${subject}` : `Commit ${shortSha}`;
+	const defaultCommitUrl = `https://github.com/${repoFullName}/commit/${commit.sha}`;
+	const commitUrl =
+		commit.htmlUrl &&
+		(commit.htmlUrl.startsWith("https://") || commit.htmlUrl.startsWith("http://"))
+			? commit.htmlUrl
+			: defaultCommitUrl;
+
+	const lines = [
+		`<b>${heading}</b>`,
+		"",
+		`<a href="${escapeHtml(commitUrl)}">${escapeHtml(label)}</a>`,
+		"",
+		`<b>Repo:</b> <code>${escapeHtml(repoFullName)}</code>`,
+	];
+
+	const branch = commit.branch?.trim();
+	if (branch) {
+		lines.push(`<b>Branch:</b> <code>${escapeHtml(branch)}</code>`);
+	}
+
+	const authorHtml = formatCommitAuthor(commit.author);
+	if (authorHtml) {
+		lines.push(`<b>Author:</b> ${authorHtml}`);
+	}
+
+	lines.push(...formatChecksSummaryLines(evaluation));
+
+	const replyMarkup: InlineKeyboardMarkup = {
+		inline_keyboard: [[{ text: "Open Commit on GitHub", url: commitUrl }]],
+	};
+
+	return { html: lines.join("\n"), replyMarkup };
+}
+
+export const formatPullRequestChecksPassedNotification = formatPullRequestChecksNotification;
 
 function extractCommand(text: string): string {
 	const firstToken = text.trim().split(/\s+/)[0] ?? "";
@@ -856,7 +1054,7 @@ async function handleCommand(message: TelegramMessage, env: Env): Promise<void> 
 			const html = [
 				"<b>GitHub Issue Notifier</b>",
 				"",
-				"Pick repositories accessible to your GitHub App and get alerted here for issues, pull requests, and passed PR checks.",
+				"Pick repositories accessible to your GitHub App and get alerted here for issues, pull requests, and check results on pushes and PRs.",
 				"",
 				"<b>Commands</b>",
 				"/repos — Browse and toggle repositories",

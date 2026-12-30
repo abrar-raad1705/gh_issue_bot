@@ -1,6 +1,6 @@
 # GitHub Issue & PR Telegram Bot
 
-Get instant Telegram notifications whenever **issues** or **pull requests** are opened, reopened, closed, or merged — and when **all PR checks pass** — in any GitHub repository you pick directly inside Telegram.
+Get instant Telegram notifications whenever **issues** or **pull requests** are opened, reopened, closed, or merged — and when **push or PR checks finish** (with pass/fail/cancelled results) — in any GitHub repository you pick directly inside Telegram.
 
 Runs on **Cloudflare Workers + D1** (always-free tier, zero cold starts, no inactivity pause) and uses a **GitHub App** so you only ever configure **one webhook URL** for all your personal and organization repositories.
 
@@ -9,11 +9,11 @@ Runs on **Cloudflare Workers + D1** (always-free tier, zero cold starts, no inac
 - **In-chat repository picker (`/repos`):** Paginated inline buttons (`✅` / `⬜`) showing every repository accessible to your GitHub App, with a **Refresh from GitHub** button.
 - **Manage subscriptions (`/list`):** View active repositories and unmute with one tap.
 - **On-demand open lists (`/issues`, `/prs`):** Fetch all currently open issues or pull requests across your subscribed repositories with pagination, refresh, and one-tap switching.
-- **Issues, Pull Requests & PR Checks:**
+- **Issues, Pull Requests & Check Results (Pushes + PRs):**
   - `🟢 New GitHub Issue` / `🔁 GitHub Issue Reopened` / `🔴 GitHub Issue Closed`
   - `🟢 New Pull Request` / `📝 New Draft Pull Request` / `🔁 Pull Request Reopened` / `🟣 Pull Request Merged` / `🔴 Pull Request Closed`
-  - `✅ All Checks Passed` — verifies that **every** latest check run and commit status on the PR's head commit has passed (deduplicated per PR commit in D1 so multi-check builds like Cloudflare Workers Builds or GitHub Actions send exactly one alert).
-  - Shows branch info (`head → base`) on PRs, labels, author, truncated description preview, check summary, and a direct **Open on GitHub** button.
+  - `✅ Push Checks Passed` / `❌ Push Checks Failed` / `⚠️ Push Checks Cancelled` and `✅ All Checks Passed` / `❌ PR Checks Failed` / `⚠️ PR Checks Cancelled` — waits until **every** latest check run and commit status on the commit finishes, skips repos with no checks configured, links failed checks directly to their logs, and deduplicates per result snapshot in D1 (while still notifying if you re-run failed checks).
+  - Shows branch info (`head → base` on PRs, branch + commit subject on direct pushes), labels, author, truncated description preview, check summary, and a direct **Open on GitHub** button.
 - **Single webhook URL:** Uses a GitHub App instead of per-repo webhooks.
 - **Organization & team ready:** Works across multiple personal/org installations and supports multiple Telegram users and group chats.
 - **Rename-safe:** Matches events by numeric `repo_id` and updates stored repo names automatically.
@@ -31,7 +31,7 @@ Runs on **Cloudflare Workers + D1** (always-free tier, zero cold starts, no inac
 flowchart LR
     GH[GitHub App] -- "POST /github/webhook\n(issues, pull_request, check_run, check_suite, status)" --> W[Cloudflare Worker]
     TG[Telegram Bot API] -- "POST /telegram/webhook\n(/repos, /list, buttons)" --> W
-    W <--> D1[(Cloudflare D1\nrepo_cache, subscriptions & pr_checks_notified)]
+    W <--> D1[(Cloudflare D1\nrepo_cache, subscriptions & commit_checks_notified)]
     W -- "JWT + Installation API" --> GHAPI[GitHub REST API]
     W -- "sendMessage / editMessageText" --> TG
 ```
@@ -63,6 +63,18 @@ flowchart LR
 > **Repo:** `octocat/hello-world`
 > **Author:** [bob](https://github.com/bob)
 > **Branch:** `fix/oauth-redirect` → `main`
+
+> **❌ Push Checks Failed**
+>
+> [a1b2c3d Fix auth redirect](https://github.com/octocat/hello-world/commit/a1b2c3d)
+>
+> **Repo:** `octocat/hello-world`
+> **Branch:** `main`
+> **Author:** `bob`
+> **Checks:** 1 failed, 2 passed
+> • ✗ [Workers Builds: upatto-web](https://github.com/octocat/hello-world/runs/3)
+> • ✓ Workers Builds: upatto-admin
+> • ✓ Workers Builds: upatto-root
 
 > **✅ All Checks Passed**
 >

@@ -156,54 +156,57 @@ export async function updateSubscriptionRepoName(
 		.run();
 }
 
-export async function hasNotifiedPrChecks(
+export async function hasNotifiedCommitChecks(
 	db: D1Database,
 	repoId: number,
-	prNumber: number,
+	targetKey: string,
 	headSha: string,
+	resultKey: string,
 ): Promise<boolean> {
 	const row = await db
 		.prepare(
 			`SELECT 1 AS found
-			 FROM pr_checks_notified
-			 WHERE repo_id = ?1 AND pr_number = ?2 AND head_sha = ?3`,
+			 FROM commit_checks_notified
+			 WHERE repo_id = ?1 AND target_key = ?2 AND head_sha = ?3 AND result_key = ?4`,
 		)
-		.bind(repoId, prNumber, headSha)
+		.bind(repoId, targetKey, headSha.toLowerCase(), resultKey)
 		.first<{ found: number }>();
 	return row !== null;
 }
 
 /**
- * Atomically records a PR check-pass notification for `(repoId, prNumber, headSha)`.
+ * Atomically records a check-completion notification for `(repoId, targetKey, headSha, resultKey)`.
  * Returns `true` if this caller claimed the notification, or `false` if already sent.
  */
-export async function claimPrChecksNotification(
+export async function claimCommitChecksNotification(
 	db: D1Database,
 	repoId: number,
-	prNumber: number,
+	targetKey: string,
 	headSha: string,
+	resultKey: string,
 ): Promise<boolean> {
 	const result = await db
 		.prepare(
-			`INSERT OR IGNORE INTO pr_checks_notified (repo_id, pr_number, head_sha, notified_at)
-			 VALUES (?1, ?2, ?3, ?4)`,
+			`INSERT OR IGNORE INTO commit_checks_notified (repo_id, target_key, head_sha, result_key, notified_at)
+			 VALUES (?1, ?2, ?3, ?4, ?5)`,
 		)
-		.bind(repoId, prNumber, headSha, new Date().toISOString())
+		.bind(repoId, targetKey, headSha.toLowerCase(), resultKey, new Date().toISOString())
 		.run();
 	return (result.meta.changes ?? 0) > 0;
 }
 
-export async function releasePrChecksNotification(
+export async function releaseCommitChecksNotification(
 	db: D1Database,
 	repoId: number,
-	prNumber: number,
+	targetKey: string,
 	headSha: string,
+	resultKey: string,
 ): Promise<void> {
 	await db
 		.prepare(
-			`DELETE FROM pr_checks_notified
-			 WHERE repo_id = ?1 AND pr_number = ?2 AND head_sha = ?3`,
+			`DELETE FROM commit_checks_notified
+			 WHERE repo_id = ?1 AND target_key = ?2 AND head_sha = ?3 AND result_key = ?4`,
 		)
-		.bind(repoId, prNumber, headSha)
+		.bind(repoId, targetKey, headSha.toLowerCase(), resultKey)
 		.run();
 }

@@ -4,7 +4,9 @@ import {
 	buildOpenIssuesView,
 	buildOpenPullRequestsView,
 	buildRepoPickerView,
+	formatCommitChecksNotification,
 	formatIssueNotification,
+	formatPullRequestChecksNotification,
 	formatPullRequestChecksPassedNotification,
 	formatPullRequestNotification,
 } from "../src/telegram.ts";
@@ -37,6 +39,14 @@ const INIT_SQL = [
 		head_sha TEXT NOT NULL,
 		notified_at TEXT NOT NULL,
 		PRIMARY KEY (repo_id, pr_number, head_sha)
+	)`,
+	`CREATE TABLE IF NOT EXISTS commit_checks_notified (
+		repo_id INTEGER NOT NULL,
+		target_key TEXT NOT NULL,
+		head_sha TEXT NOT NULL,
+		result_key TEXT NOT NULL,
+		notified_at TEXT NOT NULL,
+		PRIMARY KEY (repo_id, target_key, head_sha, result_key)
 	)`,
 ];
 
@@ -125,6 +135,7 @@ describe("Worker endpoints", () => {
 			env.DB.prepare("DELETE FROM repo_cache"),
 			env.DB.prepare("DELETE FROM subscriptions"),
 			env.DB.prepare("DELETE FROM pr_checks_notified"),
+			env.DB.prepare("DELETE FROM commit_checks_notified"),
 		]);
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
@@ -783,7 +794,413 @@ describe("Worker endpoints", () => {
 		}
 	});
 
-	it("still notifies on check_run when Commit statuses permission returns 403 and ignores non-PR commits", async () => {
+	it("notifies on direct push checks (pass, fail, rerun) and ignores repos with no checks", async () => {
+		const calls: Array<RecordedFetchCall> = [];
+		const mainSha = "1111111111111111111111111111111111111111";
+		const emptySha = "2222222222222222222222222222222222222222";
+		const skippedSha = "3333333333333333333333333333333333333333";
+
+		let mainCheckRuns: Array<{
+			id: number;
+			name: string;
+			status: string;
+			conclusion: string | null;
+			html_url?: string;
+		}> = [
+			{
+				id: 10,
+				name: "Workers Builds: upatto-web",
+				status: "completed",
+				conclusion: "failure",
+				html_url: "https://github.com/octocat/demo/runs/10",
+			},
+			{ id: 11, name: "Workers Builds: upatto-admin", status: "in_progress", conclusion: null },
+		];
+
+		const restore = mockExternalFetch(calls, (url) => {
+			if (url.endsWith("/app/installations/321/access_tokens")) {
+				return Response.json({ token: "ghs_test_token" });
+			}
+			if (url.includes("/pulls")) {
+				return Response.json([]);
+			}
+			if (url.includes(`/commits/${mainSha}/check-runs`)) {
+				return Response.json({
+					total_count: mainCheckRuns.length,
+					check_runs: mainCheckRuns,
+				});
+			}
+			if (url.includes(`/commits/${mainSha}/check-suites`)) {
+				return Response.json({
+					total_count: 1,
+					check_suites: [
+						{
+							id: 500,
+							head_branch: "main",
+							head_sha: mainSha,
+							status: "completed",
+							head_commit: {
+								id: mainSha,
+								message: "Deploy hotfix for <auth>\n\nExtra details",
+								author: { name: "Abrar" },
+							},
+						},
+					],
+				});
+			}
+			if (url.includes(`/commits/${emptySha}/check-runs`)) {
+				return Response.json({ total_count: 0, check_runs: [] });
+			}
+			if (url.includes(`/commits/${skippedSha}/check-runs`)) {
+				return Response.json({
+					total_count: 1,
+					check_runs: [{ id: 99, name: "Docs only", status: "completed", conclusion: "skipped" }],
+				});
+			}
+			if (url.endsWith("/status")) {
+				return Response.json({ state: "pending", total_count: 0, statuses: [] });
+			}
+			return new Response("Not found", { status: 404 });
+		});
+
+		try {
+			await env.DB.prepare(
+				`INSERT INTO subscriptions (chat_id, repo_id, repo_full_name, created_at)
+				 VALUES (?1, ?2, ?3, ?4)`,
+			)
+				.bind(String(TEST_USER_ID), 777_777, "octocat/demo", new Date().toISOString())
+				.run();
+
+			// 1. Check 1 fails while check 2 is still running -> waits, no alert yet
+			const failEarlyBody = JSON.stringify({
+				action: "completed",
+				installation: { id: 321 },
+				repository: { id: 777_777, full_name: "octocat/demo", owner: { login: "octocat" } },
+				check_run: {
+					id: 10,
+					name: "Workers Builds: upatto-web",
+					head_sha: mainSha,
+					status: "completed",
+					conclusion: "failure",
+					check_suite: { head_branch: "main", head_sha: mainSha },
+				},
+			});
+			const failEarlyRes = await exports.default.fetch("https://example.com/github/webhook", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-GitHub-Event": "check_run",
+					"X-Hub-Signature-256": await signGitHubBody(failEarlyBody, TEST_GH_SECRET),
+				},
+				body: failEarlyBody,
+			});
+			expect(failEarlyRes.status).toBe(200);
+			expect(await failEarlyRes.json()).toEqual({
+				ok: true,
+				ignored: true,
+				reason: "check_run_pending",
+			});
+			expect(calls).toHaveLength(0);
+
+			// 2. Check 2 finishes with success -> notifies once with Push Checks Failed
+			mainCheckRuns = [
+				{
+					id: 10,
+					name: "Workers Builds: upatto-web",
+					status: "completed",
+					conclusion: "failure",
+					html_url: "https://github.com/octocat/demo/runs/10",
+				},
+				{
+					id: 11,
+					name: "Workers Builds: upatto-admin",
+					status: "completed",
+					conclusion: "success",
+				},
+			];
+			const finishBody = JSON.stringify({
+				action: "completed",
+				installation: { id: 321 },
+				repository: { id: 777_777, full_name: "octocat/demo", owner: { login: "octocat" } },
+				check_run: {
+					id: 11,
+					name: "Workers Builds: upatto-admin",
+					head_sha: mainSha,
+					status: "completed",
+					conclusion: "success",
+					check_suite: { head_branch: "main", head_sha: mainSha },
+				},
+			});
+			const finishRes = await exports.default.fetch("https://example.com/github/webhook", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-GitHub-Event": "check_run",
+					"X-Hub-Signature-256": await signGitHubBody(finishBody, TEST_GH_SECRET),
+				},
+				body: finishBody,
+			});
+			expect(finishRes.status).toBe(200);
+			expect(await finishRes.json()).toEqual({ ok: true, notified: 1 });
+			expect(calls).toHaveLength(1);
+			const failText = String(calls[0]?.body.text);
+			expect(failText).toContain("❌ Push Checks Failed");
+			expect(failText).toContain("1111111 Deploy hotfix for &lt;auth&gt;");
+			expect(failText).toContain("<b>Branch:</b> <code>main</code>");
+			expect(failText).toContain("<b>Author:</b> <code>Abrar</code>");
+			expect(failText).toContain("<b>Checks:</b> 1 failed, 1 passed");
+			expect(failText).toContain(
+				'• ✗ <a href="https://github.com/octocat/demo/runs/10">Workers Builds: upatto-web</a>',
+			);
+			expect(failText).toContain("• ✓ Workers Builds: upatto-admin");
+
+			// 3. Follow-up check_suite completed for the exact same failure result -> deduplicated
+			calls.length = 0;
+			const dupSuiteBody = JSON.stringify({
+				action: "completed",
+				installation: { id: 321 },
+				repository: { id: 777_777, full_name: "octocat/demo", owner: { login: "octocat" } },
+				check_suite: {
+					id: 500,
+					head_branch: "main",
+					head_sha: mainSha,
+					status: "completed",
+					conclusion: "failure",
+				},
+			});
+			const dupSuiteRes = await exports.default.fetch("https://example.com/github/webhook", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-GitHub-Event": "check_suite",
+					"X-Hub-Signature-256": await signGitHubBody(dupSuiteBody, TEST_GH_SECRET),
+				},
+				body: dupSuiteBody,
+			});
+			expect(dupSuiteRes.status).toBe(200);
+			expect(await dupSuiteRes.json()).toEqual({
+				ok: true,
+				ignored: true,
+				reason: "already_notified",
+			});
+			expect(calls).toHaveLength(0);
+
+			// 4. Failed check is re-run (new check_run id) and passes -> sends Push Checks Passed
+			mainCheckRuns = [
+				{
+					id: 12,
+					name: "Workers Builds: upatto-web",
+					status: "completed",
+					conclusion: "success",
+				},
+				{
+					id: 11,
+					name: "Workers Builds: upatto-admin",
+					status: "completed",
+					conclusion: "success",
+				},
+			];
+			const rerunBody = JSON.stringify({
+				action: "completed",
+				installation: { id: 321 },
+				repository: { id: 777_777, full_name: "octocat/demo", owner: { login: "octocat" } },
+				check_run: {
+					id: 12,
+					name: "Workers Builds: upatto-web",
+					head_sha: mainSha,
+					status: "completed",
+					conclusion: "success",
+					check_suite: { head_branch: "main", head_sha: mainSha },
+				},
+			});
+			const rerunRes = await exports.default.fetch("https://example.com/github/webhook", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-GitHub-Event": "check_run",
+					"X-Hub-Signature-256": await signGitHubBody(rerunBody, TEST_GH_SECRET),
+				},
+				body: rerunBody,
+			});
+			expect(rerunRes.status).toBe(200);
+			expect(await rerunRes.json()).toEqual({ ok: true, notified: 1 });
+			expect(calls).toHaveLength(1);
+			expect(String(calls[0]?.body.text)).toContain("✅ Push Checks Passed");
+			expect(String(calls[0]?.body.text)).toContain("<b>Checks:</b> 2 passed");
+
+			// 5. Commit with no checks configured -> ignored
+			calls.length = 0;
+			const emptySuiteBody = JSON.stringify({
+				action: "completed",
+				installation: { id: 321 },
+				repository: { id: 777_777, full_name: "octocat/demo", owner: { login: "octocat" } },
+				check_suite: {
+					id: 501,
+					head_branch: "main",
+					head_sha: emptySha,
+					status: "completed",
+					conclusion: "neutral",
+				},
+			});
+			const emptySuiteRes = await exports.default.fetch("https://example.com/github/webhook", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-GitHub-Event": "check_suite",
+					"X-Hub-Signature-256": await signGitHubBody(emptySuiteBody, TEST_GH_SECRET),
+				},
+				body: emptySuiteBody,
+			});
+			expect(emptySuiteRes.status).toBe(200);
+			expect(await emptySuiteRes.json()).toEqual({
+				ok: true,
+				ignored: true,
+				reason: "no_checks",
+			});
+			expect(calls).toHaveLength(0);
+
+			// 6. Commit with only skipped checks -> ignored
+			const skippedBody = JSON.stringify({
+				action: "completed",
+				installation: { id: 321 },
+				repository: { id: 777_777, full_name: "octocat/demo", owner: { login: "octocat" } },
+				check_run: {
+					id: 99,
+					name: "Docs only",
+					head_sha: skippedSha,
+					status: "completed",
+					conclusion: "skipped",
+				},
+			});
+			const skippedRes = await exports.default.fetch("https://example.com/github/webhook", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-GitHub-Event": "check_run",
+					"X-Hub-Signature-256": await signGitHubBody(skippedBody, TEST_GH_SECRET),
+				},
+				body: skippedBody,
+			});
+			expect(skippedRes.status).toBe(200);
+			expect(await skippedRes.json()).toEqual({
+				ok: true,
+				ignored: true,
+				reason: "no_actionable_checks",
+			});
+			expect(calls).toHaveLength(0);
+		} finally {
+			restore();
+		}
+	});
+
+	it("waits for pending commit statuses even when another status failed and notifies on PR failure", async () => {
+		const calls: Array<RecordedFetchCall> = [];
+		const sha = "4444444444444444444444444444444444444444";
+		let secondStatusState = "pending";
+
+		const restore = mockExternalFetch(calls, (url) => {
+			if (url.endsWith("/app/installations/321/access_tokens")) {
+				return Response.json({ token: "ghs_test_token" });
+			}
+			if (url.includes(`/repos/octocat/demo/commits/${sha}/pulls`)) {
+				return Response.json([
+					{
+						number: 41,
+						title: "Refactor billing",
+						state: "open",
+						html_url: "https://github.com/octocat/demo/pull/41",
+						user: { login: "bob" },
+						head: { ref: "feat/billing", sha },
+						base: { ref: "main" },
+					},
+				]);
+			}
+			if (url.includes(`/repos/octocat/demo/commits/${sha}/check-runs`)) {
+				return Response.json({ total_count: 0, check_runs: [] });
+			}
+			if (url.endsWith(`/repos/octocat/demo/commits/${sha}/status`)) {
+				return Response.json({
+					state: "failure",
+					total_count: 2,
+					statuses: [
+						{
+							context: "ci/tests",
+							state: "failure",
+							target_url: "https://ci.example.com/builds/41",
+						},
+						{ context: "ci/lint", state: secondStatusState },
+					],
+				});
+			}
+			return new Response("Not found", { status: 404 });
+		});
+
+		try {
+			await env.DB.prepare(
+				`INSERT INTO subscriptions (chat_id, repo_id, repo_full_name, created_at)
+				 VALUES (?1, ?2, ?3, ?4)`,
+			)
+				.bind(String(TEST_USER_ID), 777_777, "octocat/demo", new Date().toISOString())
+				.run();
+
+			// First status fails while second status is still pending -> waits
+			const firstStatusBody = JSON.stringify({
+				sha,
+				state: "failure",
+				context: "ci/tests",
+				installation: { id: 321 },
+				repository: { id: 777_777, full_name: "octocat/demo", owner: { login: "octocat" } },
+			});
+			const firstRes = await exports.default.fetch("https://example.com/github/webhook", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-GitHub-Event": "status",
+					"X-Hub-Signature-256": await signGitHubBody(firstStatusBody, TEST_GH_SECRET),
+				},
+				body: firstStatusBody,
+			});
+			expect(firstRes.status).toBe(200);
+			expect(await firstRes.json()).toEqual({
+				ok: true,
+				ignored: true,
+				reason: "status_pending",
+			});
+			expect(calls).toHaveLength(0);
+
+			// Second status succeeds -> now all statuses are done -> sends PR Checks Failed
+			secondStatusState = "success";
+			const secondStatusBody = JSON.stringify({
+				sha,
+				state: "success",
+				context: "ci/lint",
+				installation: { id: 321 },
+				repository: { id: 777_777, full_name: "octocat/demo", owner: { login: "octocat" } },
+			});
+			const secondRes = await exports.default.fetch("https://example.com/github/webhook", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-GitHub-Event": "status",
+					"X-Hub-Signature-256": await signGitHubBody(secondStatusBody, TEST_GH_SECRET),
+				},
+				body: secondStatusBody,
+			});
+			expect(secondRes.status).toBe(200);
+			expect(await secondRes.json()).toEqual({ ok: true, notified: 1 });
+			expect(calls).toHaveLength(1);
+			const text = String(calls[0]?.body.text);
+			expect(text).toContain("❌ PR Checks Failed");
+			expect(text).toContain("#41 Refactor billing");
+			expect(text).toContain("<b>Checks:</b> 1 failed, 1 passed");
+			expect(text).toContain('• ✗ <a href="https://ci.example.com/builds/41">ci/tests</a>');
+			expect(text).toContain("• ✓ ci/lint");
+		} finally {
+			restore();
+		}
+	});
+
+	it("still notifies on check_run when Commit statuses permission returns 403 for both direct push and PR commits", async () => {
 		const calls: Array<RecordedFetchCall> = [];
 		const prSha = "dddddddddddddddddddddddddddddddddddddddd";
 		const mainSha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
@@ -808,13 +1225,19 @@ describe("Worker endpoints", () => {
 					},
 				]);
 			}
-			if (url.includes(`/repos/octocat/demo/commits/${prSha}/check-runs`)) {
+			if (url.includes(`/repos/octocat/demo/commits/${mainSha}/check-runs`)) {
 				return Response.json({
 					total_count: 1,
 					check_runs: [{ id: 1, name: "Build", status: "completed", conclusion: "success" }],
 				});
 			}
-			if (url.endsWith(`/repos/octocat/demo/commits/${prSha}/status`)) {
+			if (url.includes(`/repos/octocat/demo/commits/${prSha}/check-runs`)) {
+				return Response.json({
+					total_count: 1,
+					check_runs: [{ id: 2, name: "Build", status: "completed", conclusion: "success" }],
+				});
+			}
+			if (url.endsWith("/status")) {
 				return new Response("Resource not accessible by integration", { status: 403 });
 			}
 			return new Response("Not found", { status: 404 });
@@ -828,7 +1251,7 @@ describe("Worker endpoints", () => {
 				.bind(String(TEST_USER_ID), 777_777, "octocat/demo", new Date().toISOString())
 				.run();
 
-			// Direct push to main (no open PR) -> ignored
+			// Direct push to main (no open PR) with 403 on /status -> notifies with Push Checks Passed
 			const mainBody = JSON.stringify({
 				action: "completed",
 				installation: { id: 321 },
@@ -839,6 +1262,7 @@ describe("Worker endpoints", () => {
 					head_sha: mainSha,
 					status: "completed",
 					conclusion: "success",
+					check_suite: { head_branch: "main", head_sha: mainSha },
 				},
 			});
 			const mainRes = await exports.default.fetch("https://example.com/github/webhook", {
@@ -851,14 +1275,14 @@ describe("Worker endpoints", () => {
 				body: mainBody,
 			});
 			expect(mainRes.status).toBe(200);
-			expect(await mainRes.json()).toEqual({
-				ok: true,
-				ignored: true,
-				reason: "no_open_pr_for_commit",
-			});
-			expect(calls).toHaveLength(0);
+			expect(await mainRes.json()).toEqual({ ok: true, notified: 1 });
+			expect(calls).toHaveLength(1);
+			expect(String(calls[0]?.body.text)).toContain("✅ Push Checks Passed");
+			expect(String(calls[0]?.body.text)).toContain("Commit eeeeeee");
+			expect(String(calls[0]?.body.text)).toContain("<b>Branch:</b> <code>main</code>");
 
 			// PR commit with 403 on /status -> still notifies using check_runs
+			calls.length = 0;
 			const prBody = JSON.stringify({
 				action: "completed",
 				installation: { id: 321 },
@@ -883,6 +1307,7 @@ describe("Worker endpoints", () => {
 			expect(prRes.status).toBe(200);
 			expect(await prRes.json()).toEqual({ ok: true, notified: 1 });
 			expect(calls).toHaveLength(1);
+			expect(String(calls[0]?.body.text)).toContain("✅ All Checks Passed");
 		} finally {
 			restore();
 		}
@@ -1174,9 +1599,14 @@ describe("Telegram formatting helpers", () => {
 				base: { ref: "main" },
 			},
 			{
+				completed: true,
+				outcome: "passed",
 				allPassed: true,
 				passedCount: 9,
+				failedCount: 0,
+				cancelledOrActionCount: 0,
 				skippedOrNeutralCount: 1,
+				resultKey: "abc",
 				checks: [
 					{ name: "Workers Builds: upatto-admin", status: "success" },
 					{ name: "Workers Builds: upatto-root", status: "success" },
@@ -1202,6 +1632,90 @@ describe("Telegram formatting helpers", () => {
 		expect(formatted.replyMarkup?.inline_keyboard[0][0].url).toBe(
 			"https://github.com/obvash/Upatto-frontend/pull/27",
 		);
+	});
+
+	it("formats push commit check results for passed, failed, and cancelled outcomes", () => {
+		const failed = formatCommitChecksNotification(
+			"obvash/Upatto-frontend",
+			{
+				sha: "abcdef1234567890abcdef1234567890abcdef12",
+				branch: "main",
+				commitMessage: "Fix <redirect> loop\n\nDetailed body",
+				author: {
+					login: "abrar-raad1705",
+					htmlUrl: "https://github.com/abrar-raad1705",
+				},
+			},
+			{
+				completed: true,
+				outcome: "failed",
+				allPassed: false,
+				passedCount: 1,
+				failedCount: 2,
+				cancelledOrActionCount: 0,
+				skippedOrNeutralCount: 0,
+				resultKey: "def",
+				checks: [
+					{
+						name: "Build & Deploy",
+						status: "failure",
+						url: "https://github.com/obvash/Upatto-frontend/runs/1",
+					},
+					{
+						name: "E2E",
+						status: "timed_out",
+						url: "https://github.com/obvash/Upatto-frontend/runs/2",
+					},
+					{ name: "Lint", status: "success" },
+				],
+			},
+		);
+		expect(failed.html).toContain("<b>❌ Push Checks Failed</b>");
+		expect(failed.html).toContain(
+			'<a href="https://github.com/obvash/Upatto-frontend/commit/abcdef1234567890abcdef1234567890abcdef12">abcdef1 Fix &lt;redirect&gt; loop</a>',
+		);
+		expect(failed.html).toContain("<b>Branch:</b> <code>main</code>");
+		expect(failed.html).toContain(
+			'<b>Author:</b> <a href="https://github.com/abrar-raad1705">abrar-raad1705</a>',
+		);
+		expect(failed.html).toContain("<b>Checks:</b> 2 failed, 1 passed");
+		expect(failed.html).toContain(
+			'• ✗ <a href="https://github.com/obvash/Upatto-frontend/runs/1">Build &amp; Deploy</a>',
+		);
+		expect(failed.html).toContain(
+			'• ✗ <a href="https://github.com/obvash/Upatto-frontend/runs/2">E2E</a> (timed out)',
+		);
+		expect(failed.replyMarkup?.inline_keyboard[0][0].url).toBe(
+			"https://github.com/obvash/Upatto-frontend/commit/abcdef1234567890abcdef1234567890abcdef12",
+		);
+
+		const cancelled = formatPullRequestChecksNotification(
+			"obvash/Upatto-frontend",
+			{
+				number: 12,
+				title: "Update deps",
+				html_url: "https://github.com/obvash/Upatto-frontend/pull/12",
+				draft: true,
+				user: { login: "alice" },
+			},
+			{
+				completed: true,
+				outcome: "cancelled",
+				allPassed: false,
+				passedCount: 1,
+				failedCount: 0,
+				cancelledOrActionCount: 1,
+				skippedOrNeutralCount: 0,
+				resultKey: "ghi",
+				checks: [
+					{ name: "CI", status: "cancelled" },
+					{ name: "Lint", status: "success" },
+				],
+			},
+		);
+		expect(cancelled.html).toContain("<b>⚠️ PR Checks Cancelled (Draft)</b>");
+		expect(cancelled.html).toContain("<b>Checks:</b> 1 cancelled, 1 passed");
+		expect(cancelled.html).toContain("• ⚠ CI (cancelled)");
 	});
 
 	it("paginates open issues and PR views and renders failed repo warnings", () => {

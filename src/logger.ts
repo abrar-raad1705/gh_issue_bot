@@ -8,6 +8,9 @@ export interface LogFields {
 	repoFullName?: string | null;
 	action?: string;
 	prNumber?: number;
+	targetKey?: string;
+	outcome?: string | null;
+	branch?: string | null;
 	headSha?: string;
 	reason?: string;
 	subscribed?: boolean;
